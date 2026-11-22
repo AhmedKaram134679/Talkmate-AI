@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:talkmate_ai/controllers/auth_controller.dart';
+import 'package:talkmate_ai/data/models/user_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_user_repository.dart';
 import 'package:talkmate_ai/utils/device_identity.dart';
 
@@ -16,6 +17,7 @@ class PresenceService with WidgetsBindingObserver {
   IUserRepository get _repo => Get.find<IUserRepository>();
   StreamSubscription<bool>? _authSub;
   bool _initialized = false;
+  int _transitionSeq = 0;
 
   void init() {
     if (_initialized) return;
@@ -25,7 +27,9 @@ class PresenceService with WidgetsBindingObserver {
     // Attach to auth changes
     try {
       final auth = Get.find<AuthController>();
+      _authSub?.cancel();
       _authSub = auth.isLoggedInRx.listen((loggedIn) async {
+        if (!_initialized) return;
         if (loggedIn) {
           await _setOnline();
         } else {
@@ -41,53 +45,55 @@ class PresenceService with WidgetsBindingObserver {
   }
 
   Future<void> _setOnline() async {
+    final seq = ++_transitionSeq;
     try {
       final auth = Get.find<AuthController>();
       final uid = auth.userId;
-      if (uid.isEmpty) return;
+      if (uid.isEmpty || !_initialized) return;
 
-      // Legacy updates (optional, keeping for safety)
-      // await _repo.updateStatus(uid, UserStatus.online);
+      // Re-assert online status in database for immediate availability
+      await _repo.updateStatus(uid, UserStatus.online);
+      if (seq < _transitionSeq || !_initialized) return;
 
-      // New: Per-device presence
+      // Per-device presence
       final deviceId = await DeviceIdentity.getId();
+      if (seq < _transitionSeq || !_initialized) return;
       await _repo.updateDevicePresence(uid, deviceId,
           isOnline: true, appState: 'resumed');
     } catch (_) {}
   }
 
   Future<void> _setOffline() async {
+    final seq = ++_transitionSeq;
     try {
       final auth = Get.find<AuthController>();
       final uid = auth.userId;
-      if (uid.isEmpty) return;
+      if (uid.isEmpty || !_initialized) return;
 
-      // Legacy updates
-      // await _repo.updateStatus(uid, UserStatus.offline, lastSeen: DateTime.now());
-
-      // New: Per-device presence
       final deviceId = await DeviceIdentity.getId();
+      if (seq < _transitionSeq || !_initialized) return;
       await _repo.updateDevicePresence(uid, deviceId,
-          isOnline: false, appState: 'paused' // or detached/hidden
-          );
+          isOnline: false, appState: 'paused');
     } catch (_) {}
   }
 
   @override
   Future<void> didChangeAppLifecycleState(AppLifecycleState state) async {
+    if (!_initialized) return;
     final deviceId = await DeviceIdentity.getId();
     final auth = Get.find<AuthController>();
     final uid = auth.userId;
-    if (uid.isEmpty) return;
+    if (uid.isEmpty || !_initialized) return;
 
+    final seq = ++_transitionSeq;
     switch (state) {
       case AppLifecycleState.resumed:
-        unawaited(_setOnline()); // Handles both legacy and new
+        unawaited(_setOnline());
         break;
       case AppLifecycleState.paused:
       case AppLifecycleState.detached:
       case AppLifecycleState.hidden:
-        // Explicit app state update
+        if (seq < _transitionSeq || !_initialized) return;
         await _repo.updateDevicePresence(uid, deviceId,
             isOnline: false, appState: state.name);
         break;
@@ -97,9 +103,10 @@ class PresenceService with WidgetsBindingObserver {
   }
 
   void dispose() {
+    _initialized = false;
+    _transitionSeq++;
     WidgetsBinding.instance.removeObserver(this);
     _authSub?.cancel();
     _authSub = null;
-    _initialized = false;
   }
 }

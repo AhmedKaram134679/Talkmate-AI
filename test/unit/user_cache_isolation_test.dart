@@ -44,7 +44,8 @@ void main() {
       expect(prefs.getString('draft_chat_1_$user2'), 'Greetings from User 2');
     });
 
-    test('Cache purge on account logout cleans current user sensitive keys', () async {
+    test('Cache purge on account logout cleans current user sensitive keys',
+        () async {
       final prefs = await SharedPreferences.getInstance();
 
       const userA = 'user_active';

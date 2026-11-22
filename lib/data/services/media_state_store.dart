@@ -31,7 +31,7 @@ class MediaStateStore extends GetxService {
         try {
           final state = MediaState.fromMap(map);
           _states[state.messageId] = state;
-          
+
           ForensicLogger.log(
             tag: 'VIDEO_STATE_RESTORED',
             messageId: state.messageId,
@@ -260,12 +260,14 @@ class MediaStateStore extends GetxService {
       fileName: fileName,
       mediaType: mediaType,
       errorMessage: message.isFailed ? 'Upload failed' : null,
-      thumbnailPath: message.localThumbnailPath ?? (message.metadata?['thumbnailPath'] as String?),
+      thumbnailPath: message.localThumbnailPath ??
+          (message.metadata?['thumbnailPath'] as String?),
       remoteThumbnailUrl: message.metadata?['thumbnailUrl'] as String?,
     );
-    
-    debugPrint('VIDEO_TRACE_MEDIA_STATE_SAVE: messageId=${message.id}, fileName=$fileName, filePath=$localPath, status=${uploadStatus.name}, mediaType=$mediaType');
-    
+
+    debugPrint(
+        'VIDEO_TRACE_MEDIA_STATE_SAVE: messageId=${message.id}, fileName=$fileName, filePath=$localPath, status=${uploadStatus.name}, mediaType=$mediaType');
+
     return state;
   }
 

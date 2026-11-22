@@ -198,7 +198,9 @@ class MediaGalleryScreen extends StatelessWidget {
     if (message.isVideoMessage) {
       final localThumb = resolved.thumbnailPath;
       final remoteThumb = message.metadata?['thumbnailUrl'] as String?;
-      if (localThumb != null && localThumb.isNotEmpty && File(localThumb).existsSync()) {
+      if (localThumb != null &&
+          localThumb.isNotEmpty &&
+          File(localThumb).existsSync()) {
         provider = FileImage(File(localThumb));
       } else if (remoteThumb != null && remoteThumb.isNotEmpty) {
         provider = NetworkImage(remoteThumb);
@@ -209,15 +211,18 @@ class MediaGalleryScreen extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               IconButton(
-                icon: const Icon(Icons.play_circle_fill, size: 72, color: Colors.white),
+                icon: const Icon(Icons.play_circle_fill,
+                    size: 72, color: Colors.white),
                 onPressed: () {
                   final url = resolved.remoteUrl ?? resolved.localPath ?? '';
                   if (url.isNotEmpty) {
-                    MediaFileService.instance.openFile(
-                      url: url,
-                      messageId: message.id,
-                      chatId: message.chatId,
-                    ).ignore();
+                    MediaFileService.instance
+                        .openFile(
+                          url: url,
+                          messageId: message.id,
+                          chatId: message.chatId,
+                        )
+                        .ignore();
                   }
                 },
               ),
@@ -289,11 +294,13 @@ class MediaGalleryScreen extends StatelessWidget {
         onTap: () {
           final url = resolved.remoteUrl ?? resolved.localPath ?? '';
           if (url.isNotEmpty) {
-            MediaFileService.instance.openFile(
-              url: url,
-              messageId: message.id,
-              chatId: message.chatId,
-            ).ignore();
+            MediaFileService.instance
+                .openFile(
+                  url: url,
+                  messageId: message.id,
+                  chatId: message.chatId,
+                )
+                .ignore();
           }
         },
         child: Stack(
@@ -306,7 +313,8 @@ class MediaGalleryScreen extends StatelessWidget {
                 shape: BoxShape.circle,
               ),
               padding: const EdgeInsets.all(12),
-              child: const Icon(Icons.play_arrow, size: 64, color: Colors.white),
+              child:
+                  const Icon(Icons.play_arrow, size: 64, color: Colors.white),
             ),
           ],
         ),

@@ -55,7 +55,8 @@ class RegulatoryComplianceManager extends GetxService {
     final packId = 'legal_pack_${DateTime.now().millisecondsSinceEpoch}';
 
     // Secure evidence digest computed over session audit metadata
-    final evidenceBytes = utf8.encode('AUDIT_LOG_METADATA_FOR_$sessionId#$packId');
+    final evidenceBytes =
+        utf8.encode('AUDIT_LOG_METADATA_FOR_$sessionId#$packId');
     final evidenceBlob = base64Encode(evidenceBytes);
 
     final signature = sha256

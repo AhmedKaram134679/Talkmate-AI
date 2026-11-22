@@ -157,6 +157,8 @@ class MockChatRepository implements IChatRepository {
       lastMessageText: c.lastMessageText,
       lastMessageSenderId: c.lastMessageSenderId,
       lastMessageAt: c.lastMessageAt,
+      groupDescription: description ?? c.groupDescription,
+      creatorId: c.creatorId,
     );
     _chats[chatId] = updated;
     for (final u in c.participantIds) {

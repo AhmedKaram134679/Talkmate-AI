@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:talkmate_ai/controllers/auth_controller.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_notification_repository.dart';
+import 'package:talkmate_ai/widgets/common/app_avatar.dart';
 
 class InAppHeadsUp extends StatelessWidget {
   final String title;
@@ -52,11 +53,10 @@ class InAppHeadsUp extends StatelessWidget {
               ),
               child: Row(
                 children: [
-                  CircleAvatar(
-                    backgroundColor: theme.primaryColor.withValues(alpha: 0.1),
-                    child: avatarUrl != null
-                        ? ClipOval(child: Image.network(avatarUrl!))
-                        : Icon(Icons.person, color: theme.primaryColor),
+                  AppAvatar(
+                    imageUrl: avatarUrl,
+                    radius: 20,
+                    initials: title.isNotEmpty ? title[0] : null,
                   ),
                   const SizedBox(width: 12),
                   Expanded(

@@ -25,14 +25,16 @@ class TurnCredentialManager {
       try {
         final client = Supabase.instance.client;
         final session = client.auth.currentSession;
-        
+
         // Attempt to fetch ephemeral credentials from Supabase Edge Function
-        final response = await client.functions.invoke(
-          'get-turn-credentials',
-          headers: session != null
-              ? {'Authorization': 'Bearer ${session.accessToken}'}
-              : null,
-        ).timeout(const Duration(seconds: 8));
+        final response = await client.functions
+            .invoke(
+              'get-turn-credentials',
+              headers: session != null
+                  ? {'Authorization': 'Bearer ${session.accessToken}'}
+                  : null,
+            )
+            .timeout(const Duration(seconds: 8));
 
         if (response.status == 200 && response.data != null) {
           final data = response.data;
@@ -59,7 +61,8 @@ class TurnCredentialManager {
           }
         }
       } catch (e) {
-        debugPrint('⚠️ [TurnCredentialManager] Edge Function fetch failed or unconfigured ($e). Falling back to AppConfig.');
+        debugPrint(
+            '⚠️ [TurnCredentialManager] Edge Function fetch failed or unconfigured ($e). Falling back to AppConfig.');
       }
 
       // Fallback: AppConfig default STUN / configured ICE servers

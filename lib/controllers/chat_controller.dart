@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:image_picker/image_picker.dart'; // Provides XFile
@@ -62,7 +63,9 @@ class ChatController extends GetxController with WidgetsBindingObserver {
 
   String get _chatsKey {
     final uid = _getUserId();
-    return uid != null && uid.isNotEmpty ? '${_chatsKeyBase}_$uid' : _chatsKeyBase;
+    return uid != null && uid.isNotEmpty
+        ? '${_chatsKeyBase}_$uid'
+        : _chatsKeyBase;
   }
 
   final RxList<ChatModel> _chats = <ChatModel>[].obs;
@@ -83,6 +86,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   final RxString _lockReason = ''.obs;
   // Cache of userId -> displayName to resolve chat titles for individual chats
   final Map<String, String> _userNameCache = {};
+  // Cache of userId -> photoUrl to resolve avatars for individual chats
+  final Map<String, String> _userAvatarCache = {};
   // [Stage S1] Track last message ID per chat to trigger receive sound
   final Map<String, String> _lastAcknowledgedMessageId = {};
   String _shortId(String id) {
@@ -105,6 +110,15 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   Worker? _uidWorker;
   Timer? _chatsRetryTimer;
   Timer? _cacheDebounceTimer;
+  final Map<String, Timer?> _messagesRetryTimers = {};
+  final Map<String, int> _messagesRetryAttempts = {};
+  final RxMap<String, bool> _syncFailedChats = <String, bool>{}.obs;
+  final Set<String> _reconcilingChats = {};
+
+  /// Tracks whether a chat has more messages remaining on the server beyond the batch ceiling.
+  final RxMap<String, bool> _hasMoreUnreconciledMessages = <String, bool>{}.obs;
+  final Connectivity _connectivity = Connectivity();
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   bool _useChatsFallback = false; // use no-order query while index is building
 
   // Core Foundation repositories & services
@@ -124,6 +138,12 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   RxString get lastActiveChatIdRx => _lastActiveChatId;
   bool get isInputLocked => _isInputLocked.value;
   String get lockReason => _lockReason.value;
+
+  bool isSyncFailed(String chatId) => _syncFailedChats[chatId] ?? false;
+  RxMap<String, bool> get syncFailedChats => _syncFailedChats;
+  bool hasMoreUnreconciledMessages(String chatId) =>
+      _hasMoreUnreconciledMessages[chatId] ?? false;
+  RxMap<String, bool> get unreconciledChats => _hasMoreUnreconciledMessages;
 
   List<ChatModel> get filteredChats {
     if (_searchQuery.value.isEmpty) return _chats;
@@ -148,7 +168,15 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     // Avoid "setState() or markNeedsBuild() called during build" by wrapping in microtask
     // especially when called from initState during navigation.
     Future.microtask(() {
+      final oldChatId = _activeChatId.value;
       _activeChatId.value = chatId ?? '';
+
+      // Phase 01B: Lazy message stream management
+      // Detach previous active chat stream if switching to a new chat or closing
+      if (oldChatId.isNotEmpty && oldChatId != chatId) {
+        _detachChatMessagesStream(oldChatId);
+      }
+
       if (chatId != null && chatId.isNotEmpty) {
         _lastActiveChatId.value = chatId;
         _attachMessagesStream(chatId);
@@ -157,6 +185,19 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         });
       }
     });
+  }
+
+  void _detachChatMessagesStream(String chatId) {
+    if (AppConfig.isDebugMode) {
+      debugPrint(
+          'detachChatMessagesStream: releasing stream for chatId=$chatId');
+    }
+    _messagesSubs[chatId]?.cancel();
+    _messagesSubs.remove(chatId);
+    _messagesRetryTimers[chatId]?.cancel();
+    _messagesRetryTimers.remove(chatId);
+    _messagesRetryAttempts.remove(chatId);
+    _syncFailedChats.remove(chatId);
   }
 
   // --- Utilities ---
@@ -256,7 +297,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     // Secure file in permanent Documents storage to prevent temp folder deletion
     String finalPath = file.path;
     try {
-      final permFile = await MediaCacheManager().saveFilePermanently(file.path, localId);
+      final permFile =
+          await MediaCacheManager().saveFilePermanently(file.path, localId);
       finalPath = permFile.path;
       ForensicLogger.log(
         tag: 'VIDEO_MOVED_TO_PERMANENT_STORAGE',
@@ -267,7 +309,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         status: 'queued',
       );
     } catch (e) {
-      debugPrint('⚠️ Failed to save file permanently, fallback to original path: $e');
+      debugPrint(
+          '⚠️ Failed to save file permanently, fallback to original path: $e');
     }
 
     // Generate video thumbnail immediately
@@ -708,12 +751,20 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   // --- Reactions, edit, delete ---
   final Map<String, DateTime> _lastReactionTime = {};
 
+  static bool isSyntheticMessageId(String messageId) =>
+      messageId.startsWith('meta_');
+
   Future<void> addReaction({
     required String chatId,
     required String messageId,
     required String emoji,
   }) async {
     if (_isInputLocked.value) return;
+    if (isSyntheticMessageId(messageId)) {
+      debugPrint(
+          'Synthetic preview message ($messageId) cannot receive reactions.');
+      return;
+    }
     if (AppConfig.useMockData ||
         chatId.isEmpty ||
         messageId.isEmpty ||
@@ -783,6 +834,10 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     required String newText,
   }) async {
     if (chatId.isEmpty || messageId.isEmpty || newText.trim().isEmpty) return;
+    if (isSyntheticMessageId(messageId)) {
+      debugPrint('Synthetic preview message ($messageId) cannot be edited.');
+      return;
+    }
     try {
       await Get.find<IMessageRepository>().editMessageText(
         chatId,
@@ -814,6 +869,11 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     required String emoji,
   }) async {
     if (chatId.isEmpty || messageId.isEmpty || emoji.isEmpty) return;
+    if (isSyntheticMessageId(messageId)) {
+      debugPrint(
+          'Synthetic preview message ($messageId) cannot receive reactions.');
+      return;
+    }
     final uid = _getUserId();
     if (uid == null) return;
 
@@ -914,6 +974,11 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       sub.cancel();
     }
     _messagesSubs.clear();
+    for (final timer in _messagesRetryTimers.values) {
+      timer?.cancel();
+    }
+    _messagesRetryTimers.clear();
+    _messagesRetryAttempts.clear();
     // Cancel all typing subscriptions
     for (final sub in _typingSubs.values) {
       sub.cancel();
@@ -936,20 +1001,73 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     final isGroup = c.isGroup;
     final resolvedName =
         isGroup ? (c.groupName ?? 'مجموعة') : _resolveIndividualName(c);
+
+    final chatMeta = Map<String, dynamic>.from(c.toJson());
+    if (isGroup && c.groupPhotoRevision > 0) {
+      chatMeta['groupPhotoRevision'] = c.groupPhotoRevision;
+    }
+
+    // Preserve existing mapped or cached lastMessage if available
+    MessageModel? lastMsg;
+    if (_chatMessages.containsKey(c.id) && _chatMessages[c.id]!.isNotEmpty) {
+      lastMsg = _chatMessages[c.id]!.last;
+    } else {
+      final existingIdx = _chats.indexWhere((existing) => existing.id == c.id);
+      if (existingIdx != -1) {
+        lastMsg = _chats[existingIdx].lastMessage;
+      }
+    }
+
+    // If still null, synthesize lastMessage preview from chat metadata if present
+    if (lastMsg == null &&
+        (c.lastMessageText != null || c.lastMessageAt != null)) {
+      lastMsg = MessageModel(
+        id: 'meta_${c.id}',
+        chatId: c.id,
+        senderId: c.lastMessageSenderId ?? '',
+        content: c.lastMessageText ?? '',
+        type: MessageType.text,
+        status: MessageStatus.sent,
+        timestamp: c.lastMessageAt ?? c.updatedAt ?? c.createdAt,
+        metadata: const {'isSyntheticPreview': true},
+      );
+    }
+
+    String? resolvedAvatar;
+    if (isGroup) {
+      resolvedAvatar = c.groupPhotoUrl;
+    } else {
+      final me = Get.find<AuthController>().userId;
+      final otherId = c.participantIds.firstWhere(
+        (id) => id != me,
+        orElse: () => '',
+      );
+      if (otherId.isNotEmpty) {
+        resolvedAvatar = _userAvatarCache[otherId];
+        // If avatar is not yet cached or name missing, asynchronously resolve and cache
+        if (resolvedAvatar == null || !_userNameCache.containsKey(otherId)) {
+          _fetchAndApplyUserName(otherId, c.id);
+        }
+      }
+    }
+
     return ChatModel(
       id: c.id,
       name: resolvedName,
       type: isGroup ? ChatType.group : ChatType.individual,
       participantIds: c.participantIds,
-      avatar: c.groupPhotoUrl,
-      lastActivity: c.lastMessageAt ?? c.updatedAt,
+      avatar: resolvedAvatar,
+      lastMessage: lastMsg,
+      lastMessageId: lastMsg?.id,
+      lastActivity: c.lastMessageAt ?? c.updatedAt ?? lastMsg?.timestamp,
       createdAt: c.createdAt,
       updatedAt: c.updatedAt ?? c.createdAt,
       isMuted: c.isMuted ?? false,
       muteUntil: c.muteUntil,
       isPinned: c.isPinned ?? false,
-      isArchived: false, // Not in data model yet, assumes active
-      unreadCount: 0, // Not yet implemented in data model
+      isArchived: c.isArchived ?? false,
+      unreadCount: 0,
+      metadata: chatMeta,
     );
   }
 
@@ -959,6 +1077,10 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     required String messageId,
   }) async {
     if (chatId.isEmpty || messageId.isEmpty) return;
+    if (isSyntheticMessageId(messageId)) {
+      debugPrint('Synthetic preview message ($messageId) cannot be deleted.');
+      return;
+    }
     // Stage R: Secure deletion using record append in JSONB
     final me = _getUserId();
     if (me == null) return;
@@ -1000,6 +1122,10 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     required String messageId,
   }) async {
     if (chatId.isEmpty || messageId.isEmpty) return;
+    if (isSyntheticMessageId(messageId)) {
+      debugPrint('Synthetic preview message ($messageId) cannot be deleted.');
+      return;
+    }
     try {
       final deleterName = Get.find<AuthController>().userName.isNotEmpty
           ? Get.find<AuthController>().userName
@@ -1026,6 +1152,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     final me = _getUserId();
     if (me == null) return;
     for (final id in messageIds) {
+      if (isSyntheticMessageId(id)) continue;
       try {
         await Get.find<IMessageRepository>().deleteMessageForMe(
           chatId: chatId,
@@ -1129,26 +1256,121 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     try {
       final user = await Get.find<IUserRepository>().getById(userId);
       String name = '';
+      String? photoUrl;
       if (user is user_models.AppUser) {
         if ((user.displayName?.isNotEmpty ?? false)) {
           name = user.displayName!;
         } else if (user.email.isNotEmpty) {
           name = user.email;
         }
+        if (user.photoUrl != null && user.photoUrl!.isNotEmpty) {
+          photoUrl = user.photoUrl;
+        }
       }
       if (name.isEmpty) {
         name = _shortId(userId);
       }
+      var updated = false;
       if (name.isNotEmpty) {
         _userNameCache[userId] = name;
+        updated = true;
+      }
+      if (photoUrl != null && photoUrl.isNotEmpty) {
+        _userAvatarCache[userId] = photoUrl;
+        updated = true;
+      }
+      if (updated) {
         final idx = _chats.indexWhere((c) => c.id == chatId);
         if (idx != -1) {
-          _chats[idx] = _chats[idx].copyWith(name: name);
+          _chats[idx] = _chats[idx].copyWith(
+            name: name.isNotEmpty ? name : _chats[idx].name,
+            avatar: photoUrl ?? _chats[idx].avatar,
+          );
           await _saveCachedData();
         }
       }
     } catch (e) {
-      debugPrint('Failed to resolve user name for $userId: $e');
+      debugPrint('Failed to resolve user info for $userId: $e');
+    }
+  }
+
+  /// Maps to track latest update version tokens to prevent out-of-order stale async overwrites
+  final Map<String, int> _userAvatarMutationSeq = {};
+  final Map<String, int> _groupAvatarMutationSeq = {};
+
+  /// Update user avatar cache and any corresponding individual chats in memory
+  Future<void> updateUserAvatar(String userId, String? photoUrl,
+      {int? sequenceToken}) async {
+    if (userId.isEmpty) return;
+    if (sequenceToken != null) {
+      final lastSeq = _userAvatarMutationSeq[userId] ?? 0;
+      if (sequenceToken < lastSeq) {
+        debugPrint(
+            'Ignoring stale updateUserAvatar for $userId: seq=$sequenceToken < lastSeq=$lastSeq');
+        return;
+      }
+      _userAvatarMutationSeq[userId] = sequenceToken;
+    } else {
+      _userAvatarMutationSeq[userId] = DateTime.now().millisecondsSinceEpoch;
+    }
+
+    if (photoUrl != null && photoUrl.isNotEmpty) {
+      _userAvatarCache[userId] = photoUrl;
+    } else {
+      _userAvatarCache.remove(userId);
+    }
+
+    final me = _getUserId();
+    bool modified = false;
+    for (int i = 0; i < _chats.length; i++) {
+      final chat = _chats[i];
+      if (chat.type == ChatType.individual &&
+          chat.participantIds.contains(userId)) {
+        final otherId =
+            chat.participantIds.firstWhere((id) => id != me, orElse: () => '');
+        if (otherId == userId) {
+          _chats[i] = chat.copyWith(avatar: photoUrl);
+          modified = true;
+        }
+      }
+    }
+    if (modified) {
+      _chats.refresh();
+      await _saveCachedData();
+    }
+  }
+
+  /// Update group metadata in memory and notify UI
+  Future<void> updateGroupMetadataLocally(String chatId,
+      {String? name, String? photoUrl, int? sequenceToken}) async {
+    if (chatId.isEmpty) return;
+    if (sequenceToken != null) {
+      final lastSeq = _groupAvatarMutationSeq[chatId] ?? 0;
+      if (sequenceToken < lastSeq) {
+        debugPrint(
+            'Ignoring stale updateGroupMetadataLocally for $chatId: seq=$sequenceToken < lastSeq=$lastSeq');
+        return;
+      }
+      _groupAvatarMutationSeq[chatId] = sequenceToken;
+    } else {
+      _groupAvatarMutationSeq[chatId] = DateTime.now().millisecondsSinceEpoch;
+    }
+    final idx = _chats.indexWhere((c) => c.id == chatId);
+    if (idx != -1) {
+      final existing = _chats[idx];
+      final newPhoto = photoUrl ?? existing.avatar;
+      final existingMeta =
+          Map<String, dynamic>.from(existing.metadata ?? <String, dynamic>{});
+      if (sequenceToken != null) {
+        existingMeta['groupPhotoRevision'] = sequenceToken;
+      }
+      _chats[idx] = existing.copyWith(
+        name: (name != null && name.isNotEmpty) ? name : existing.name,
+        avatar: newPhoto,
+        metadata: existingMeta,
+      );
+      _chats.refresh();
+      await _saveCachedData();
     }
   }
 
@@ -1250,7 +1472,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     debugPrint(
         '🔍 [ChatController] UPLOAD_MAPPING_CHECK: messageId=${m.id}, localId=${m.localId}, status=$effectiveStatus, hasMediaState=${mediaState != null}');
 
-    // Source filename priority:
+    // Source filename priority for media messages:
     // 1. MediaState fileName (authoritative)
     // 2. originalFileName from reactions
     // 3. filename from reactions
@@ -1262,11 +1484,21 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         (m.mediaUrl != null ? extractFileName(m.mediaUrl!) : null) ??
         'ملف';
 
+    final isTextLike = m.type == data_msg_models.MessageType.text ||
+        m.type == data_msg_models.MessageType.system ||
+        m.type == data_msg_models.MessageType.chat;
+
+    // Fix Problem A: Text messages must ALWAYS retain their actual text.
+    // Media messages prefer m.text (caption/filename) if present, else effectiveFileName.
+    final effectiveContent = isTextLike
+        ? (m.text ?? '')
+        : (m.text != null && m.text!.isNotEmpty ? m.text! : effectiveFileName);
+
     return MessageModel(
       id: m.id,
       chatId: m.chatId,
       senderId: m.senderId,
-      content: effectiveFileName,
+      content: effectiveContent,
       type: _mapMessageTypeFromData(m.type),
       status: effectiveStatus,
       timestamp: m.createdAt,
@@ -1275,8 +1507,9 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       userReactions: m.reactions ?? {},
       reactionCounts: m.reactionCounts ?? {},
       localFilePath: mediaState?.localPath ?? m.localFilePath,
-      originalFileName: effectiveFileName,
-      localThumbnailPath: mediaState?.thumbnailPath ?? m.reactions?['localThumbnailPath'],
+      originalFileName: isTextLike ? null : effectiveFileName,
+      localThumbnailPath:
+          mediaState?.thumbnailPath ?? m.reactions?['localThumbnailPath'],
       uploadProgress: mediaState?.lastKnownProgress ?? 0.0,
     );
   }
@@ -1542,6 +1775,26 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _initialize();
     _setupSovereignLockdown();
+
+    // Listen to network connectivity restoration to recover any exhausted retries
+    try {
+      _connectivitySub = _connectivity.onConnectivityChanged.listen((results) {
+        if (results.any((r) => r != ConnectivityResult.none)) {
+          if (AppConfig.isDebugMode) {
+            debugPrint(
+                'ChatController: Network restored, checking stream recovery...');
+          }
+          final active = _activeChatId.value;
+          if (active.isNotEmpty && !_messagesSubs.containsKey(active)) {
+            _messagesRetryAttempts.remove(active);
+            _syncFailedChats.remove(active);
+            _attachMessagesStream(active);
+          }
+        }
+      });
+    } catch (e) {
+      debugPrint('ChatController: Connectivity listener setup warning: $e');
+    }
     // Re-attach realtime when auth state becomes logged in
     try {
       final auth = Get.find<AuthController>();
@@ -1557,6 +1810,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
             _chats.clear();
             _chatMessages.clear();
             _userNameCache.clear();
+            _userAvatarCache.clear();
             _lastActiveChatId.value = '';
             _activeChatId.value = '';
           }
@@ -1570,6 +1824,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
           _chats.clear();
           _chatMessages.clear();
           _userNameCache.clear();
+          _userAvatarCache.clear();
           _lastActiveChatId.value = '';
           _activeChatId.value = '';
           if (uid.isNotEmpty) {
@@ -1581,7 +1836,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       // React to token refresh to update Realtime subscriptions
       // [Stage R]: Debounced Realtime Restart
       Timer? refreshDebounce;
-      _authStateSub = Supabase.instance.client.auth.onAuthStateChange.listen((data) {
+      _authStateSub =
+          Supabase.instance.client.auth.onAuthStateChange.listen((data) {
         if (data.event == AuthChangeEvent.tokenRefreshed) {
           if (!AppConfig.useMockData && auth.isLoggedIn) {
             refreshDebounce?.cancel();
@@ -1685,9 +1941,15 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       if (AppConfig.isDebugMode) {
         debugPrint('watchUserChats emitted ${remoteChats.length} chats');
       }
-      // Ensure message streams are attached for each chat
+      // Phase 01B Lazy Stream Architecture:
+      // watchUserChats manages conversation list metadata, participant changes,
+      // unread counts, and lastMessage previews. It attaches typing indicators for
+      // conversations, but lazily attaches full message streams only for the active chat.
+      final active = _activeChatId.value;
+      if (active.isNotEmpty && remoteChats.any((c) => c.id == active)) {
+        _attachMessagesStream(active);
+      }
       for (final c in remoteChats) {
-        _attachMessagesStream(c.id);
         _attachTypingStream(c.id);
       }
       _saveCachedData();
@@ -1749,6 +2011,106 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     });
   }
 
+  /// Reconcile missed messages for a chat incrementally until fully up to date.
+  Future<void> reconcileChatMessages(String chatId) async {
+    if (_reconcilingChats.contains(chatId)) return;
+    _reconcilingChats.add(chatId);
+
+    try {
+      if (AppConfig.isDebugMode) {
+        debugPrint(
+            'reconcileChatMessages[$chatId]: starting incremental reconciliation...');
+      }
+
+      // 1. Determine the latest known persisted, confirmed message from local DB
+      // Exclude pending/uploading/failed messages to prevent synthetic/unconfirmed IDs
+      // from poisoning or halting the remote cursor query.
+      final localMsgs = await _localRepo.getChatMessages(chatId);
+      DateTime? cursorTime;
+      String? cursorId;
+
+      if (localMsgs.isNotEmpty) {
+        // local_messages are ordered created_at DESC in getChatMessages.
+        // Find the first message that is confirmed on server (not pending, uploading, or failed).
+        final confirmedMsgs = localMsgs.where((m) =>
+            m.status != data_msg_models.MessageStatus.pending &&
+            m.status != data_msg_models.MessageStatus.uploading &&
+            m.status != data_msg_models.MessageStatus.failed &&
+            !isSyntheticMessageId(m.id));
+
+        if (confirmedMsgs.isNotEmpty) {
+          final latest = confirmedMsgs.first;
+          cursorTime = latest.createdAt;
+          cursorId = latest.id;
+        }
+      }
+
+      // 2. Paginate incrementally in batches of 100 with bounded iteration ceiling
+      bool hasMore = true;
+      int totalRecovered = 0;
+      int batchCount = 0;
+      const int maxBatches =
+          50; // Safety ceiling to prevent infinite loops (5,000 messages)
+
+      while (hasMore && batchCount < maxBatches) {
+        batchCount++;
+        final batch = await Get.find<IMessageRepository>().fetchMessagesAfter(
+          chatId: chatId,
+          afterCreatedAt: cursorTime,
+          afterMessageId: cursorId,
+          limit: 100,
+        );
+
+        if (batch.isEmpty) {
+          hasMore = false;
+          break;
+        }
+
+        totalRecovered += batch.length;
+        for (final msg in batch) {
+          // Idempotent save to local SQLite
+          await _localRepo.saveMessage(msg);
+        }
+
+        // Update cursor to the last message of this batch
+        final lastInBatch = batch.last;
+        // Detect stagnation if the server returned the same cursor
+        if (cursorTime == lastInBatch.createdAt && cursorId == lastInBatch.id) {
+          debugPrint(
+              'reconcileChatMessages[$chatId]: cursor stagnated at id ${lastInBatch.id}. Halting reconciliation.');
+          hasMore = false;
+          break;
+        }
+
+        cursorTime = lastInBatch.createdAt;
+        cursorId = lastInBatch.id;
+
+        if (batch.length < 100) {
+          hasMore = false;
+        }
+      }
+
+      // If the loop terminated because it hit the safety ceiling but more messages remain on server:
+      if (hasMore && batchCount >= maxBatches) {
+        _hasMoreUnreconciledMessages[chatId] = true;
+        debugPrint(
+            'reconcileChatMessages[$chatId]: reached batch safety ceiling ($maxBatches batches / $totalRecovered messages). '
+            'More messages remain on server. Cursor preserved at $cursorTime / $cursorId.');
+      } else {
+        _hasMoreUnreconciledMessages[chatId] = false;
+      }
+
+      if (AppConfig.isDebugMode) {
+        debugPrint(
+            'reconcileChatMessages[$chatId]: recovered $totalRecovered missed messages.');
+      }
+    } catch (e) {
+      debugPrint('reconcileChatMessages[$chatId] error: $e');
+    } finally {
+      _reconcilingChats.remove(chatId);
+    }
+  }
+
   void _attachRealtimeAfterDelay(Duration delay) {
     _chatsRetryTimer?.cancel();
     _chatsRetryTimer = Timer(delay, () {
@@ -1768,6 +2130,10 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     if (AppConfig.isDebugMode) {
       debugPrint('attachMessagesStream: chatId=$chatId');
     }
+
+    // Trigger asynchronous incremental reconciliation upon stream attachment / recovery
+    unawaited(reconcileChatMessages(chatId));
+
     final remoteStream = rx_dart.RetryWhenStream(
       () =>
           Get.find<IMessageRepository>().watchChatMessages(chatId, limit: 100),
@@ -1842,12 +2208,17 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         .throttleTime(const Duration(milliseconds: 300),
             trailing: true, leading: true)
         .listen((combinedMsgs) {
+      _messagesRetryAttempts.remove(chatId);
       _chatMessages[chatId] = combinedMsgs;
-      
+
       // Add forensic logging for media message reconstruction (VIDEO_TRACE_CHAT_REBUILD)
       for (final msg in combinedMsgs) {
-        if (msg.isVideoMessage || msg.isImageMessage || msg.isAudioMessage || msg.isFileMessage) {
-          debugPrint('VIDEO_TRACE_CHAT_REBUILD: messageId=${msg.id}, fileName=${msg.content}, localPath=${msg.localFilePath}, mediaUrl=${msg.metadata?["mediaUrl"]}, status=${msg.status.name}, mediaType=${msg.type.name}');
+        if (msg.isVideoMessage ||
+            msg.isImageMessage ||
+            msg.isAudioMessage ||
+            msg.isFileMessage) {
+          debugPrint(
+              'VIDEO_TRACE_CHAT_REBUILD: messageId=${msg.id}, fileName=${msg.content}, localPath=${msg.localFilePath}, mediaUrl=${msg.metadata?["mediaUrl"]}, status=${msg.status.name}, mediaType=${msg.type.name}');
         }
       }
 
@@ -1919,19 +2290,32 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       } catch (_) {}
       _messagesSubs.remove(chatId);
 
-      // Sovereign Recovery Plan (C6): Schedule a re-attachment attempt
+      // Sovereign Recovery Plan (C6): Schedule a re-attachment attempt with bounded exponential backoff
       if (errStr.contains('channelError') ||
           errStr.contains('1006') ||
           errStr.contains('JWT') ||
-          errStr.contains('expired')) {
-        Timer(const Duration(seconds: 5), () {
-          final auth = Get.find<AuthController>();
-          if (auth.userId.isNotEmpty && !_messagesSubs.containsKey(chatId)) {
-            debugPrint(
-                'attachMessagesStream[$chatId]: Attempting recovery re-attachment...');
-            _attachMessagesStream(chatId);
-          }
-        });
+          errStr.contains('expired') ||
+          errStr.contains('SocketException')) {
+        _messagesRetryTimers[chatId]?.cancel();
+        final currentAttempts = _messagesRetryAttempts[chatId] ?? 0;
+        if (currentAttempts < 5) {
+          _messagesRetryAttempts[chatId] = currentAttempts + 1;
+          final delaySeconds = (2 << currentAttempts).clamp(2, 30);
+          _messagesRetryTimers[chatId] =
+              Timer(Duration(seconds: delaySeconds), () {
+            _messagesRetryTimers.remove(chatId);
+            final auth = Get.find<AuthController>();
+            if (auth.userId.isNotEmpty && !_messagesSubs.containsKey(chatId)) {
+              debugPrint(
+                  'attachMessagesStream[$chatId]: Attempting recovery re-attachment (attempt ${currentAttempts + 1}, delay ${delaySeconds}s)...');
+              _attachMessagesStream(chatId);
+            }
+          });
+        } else {
+          debugPrint(
+              'attachMessagesStream[$chatId]: Exceeded max retry attempts (5). Setting sync failure flag.');
+          _syncFailedChats[chatId] = true;
+        }
       }
       if (AppConfig.isDebugMode) {
         if (errStr.contains('permission-denied')) {
@@ -2108,8 +2492,6 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     }
   }
 
-
-
   void setSearchQuery(String query) {
     _searchQuery.value = query;
   }
@@ -2123,7 +2505,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     try {
       final uid = _getUserId();
       if (uid != null && uid.isNotEmpty) {
-        final chats = await Get.find<IChatRepository>().watchUserChats(uid).first;
+        final chats =
+            await Get.find<IChatRepository>().watchUserChats(uid).first;
         _chats.assignAll(chats.map(_mapChatFromData));
         await _saveCachedData();
       }
@@ -2188,7 +2571,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     return mapped;
   }
 
-  Future<ChatModel> getOrCreateDirectChat(String otherUserId, {String? otherUserName}) async {
+  Future<ChatModel> getOrCreateDirectChat(String otherUserId,
+      {String? otherUserName}) async {
     final currentUserId = Get.find<AuthController>().userId;
     // Check local memory first
     final existingChat = _chats.firstWhereOrNull((c) =>
@@ -2333,8 +2717,6 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       );
     }
   }
-
-
 
   void _updateMessageStatus(String messageId, MessageStatus status) {
     for (final chatId in _chatMessages.keys) {
@@ -2685,6 +3067,26 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     await _syncEngine.retryMessage(localId);
   }
 
+  @visibleForTesting
+  MessageModel mapMessageFromDataForTest(data_msg_models.Message m) {
+    return _mapMessageFromData(m);
+  }
+
+  @visibleForTesting
+  ChatModel mapChatFromDataForTest(data_chat_models.Chat c) {
+    return _mapChatFromData(c);
+  }
+
+  @visibleForTesting
+  void cancelMessagesSubscriptionForTest(String chatId) {
+    _messagesSubs[chatId]?.cancel();
+    _messagesSubs.remove(chatId);
+  }
+
+  @visibleForTesting
+  bool hasMessagesSubscription(String chatId) =>
+      _messagesSubs.containsKey(chatId);
+
   @override
   void onClose() {
     _detachRealtime();
@@ -2702,6 +3104,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     _cacheDebounceTimer = null;
     _chatsRetryTimer?.cancel();
     _chatsRetryTimer = null;
+    _connectivitySub?.cancel();
+    _connectivitySub = null;
 
     super.onClose();
   }

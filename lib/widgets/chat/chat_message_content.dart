@@ -189,7 +189,8 @@ class ChatMessageContent extends StatelessWidget {
           borderRadius: BorderRadius.circular(10),
           child: ConstrainedBox(
             constraints: BoxConstraints(
-              maxWidth: (MediaQuery.of(context).size.width * 0.6).clamp(200.0, 420.0),
+              maxWidth:
+                  (MediaQuery.of(context).size.width * 0.6).clamp(200.0, 420.0),
               maxHeight: 260,
             ),
             child: Stack(
@@ -267,7 +268,8 @@ class ChatMessageContent extends StatelessWidget {
             borderRadius: BorderRadius.circular(10),
             child: ConstrainedBox(
               constraints: BoxConstraints(
-                maxWidth: (MediaQuery.of(context).size.width * 0.6).clamp(200.0, 420.0),
+                maxWidth: (MediaQuery.of(context).size.width * 0.6)
+                    .clamp(200.0, 420.0),
                 maxHeight: 260,
               ),
               child: Stack(

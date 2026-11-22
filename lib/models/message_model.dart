@@ -29,15 +29,15 @@ enum MessageType {
   call
 }
 
-enum MessageStatus { 
-  local,        // Message created locally, not uploaded
-  uploading,    // Upload in progress
-  uploaded,     // Upload completed, ready to send
-  pending,      // Sending to server
-  sent,         // Received by server
-  delivered,    // Delivered to recipient
-  read,         // Read by recipient
-  failed        // Upload or send failed
+enum MessageStatus {
+  local, // Message created locally, not uploaded
+  uploading, // Upload in progress
+  uploaded, // Upload completed, ready to send
+  pending, // Sending to server
+  sent, // Received by server
+  delivered, // Delivered to recipient
+  read, // Read by recipient
+  failed // Upload or send failed
 }
 
 /// يمثل رسالة معروضة في الواجهة UI مع بيانات تساعد على التقديم والتفاعل.
@@ -60,7 +60,7 @@ class MessageModel {
   final Map<String, String> userReactions;
   final Map<String, int> reactionCounts;
   final Set<String> syncingReactions;
-  
+
   // Media upload tracking fields (Phase 2)
   final String? localFilePath;
   final String? cachedFilePath;
@@ -276,7 +276,8 @@ class MessageModel {
   bool get hasAttachments => attachments != null && attachments!.isNotEmpty;
   bool get isReply => replyToMessageId != null;
   bool get hasLocalFile => localFilePath != null && localFilePath!.isNotEmpty;
-  bool get hasCachedFile => cachedFilePath != null && cachedFilePath!.isNotEmpty;
+  bool get hasCachedFile =>
+      cachedFilePath != null && cachedFilePath!.isNotEmpty;
 
   String getTypeText(AppLocalizations l10n) {
     switch (type) {

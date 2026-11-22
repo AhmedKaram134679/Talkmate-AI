@@ -98,6 +98,36 @@ class SupabaseMessageRepository implements IMessageRepository {
   }
 
   @override
+  Future<List<Message>> fetchMessagesAfter({
+    required String chatId,
+    DateTime? afterCreatedAt,
+    String? afterMessageId,
+    int limit = 100,
+  }) async {
+    var query = _client.from('messages').select().eq('chat_id', chatId);
+
+    if (afterCreatedAt != null) {
+      final isoTime = afterCreatedAt.toIso8601String();
+      if (afterMessageId != null && afterMessageId.isNotEmpty) {
+        // True composite cursor: (created_at > afterCreatedAt) OR (created_at == afterCreatedAt AND id > afterMessageId)
+        query = query.or(
+            'created_at.gt.$isoTime,and(created_at.eq.$isoTime,id.gt.$afterMessageId)');
+      } else {
+        query = query.gt('created_at', isoTime);
+      }
+    }
+
+    final response = await query
+        .order('created_at', ascending: true)
+        .order('id', ascending: true)
+        .limit(limit);
+
+    return (response as List)
+        .map((map) => Message.fromJson(map, map['id']))
+        .toList();
+  }
+
+  @override
   Future<void> updateStatus(
       String chatId, String messageId, MessageStatus status) async {
     try {

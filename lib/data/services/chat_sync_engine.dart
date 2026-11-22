@@ -291,7 +291,8 @@ class ChatSyncEngine extends GetxService {
         // [Stage B2]: Decouple persistent message sync failure from active calling.
         // We do NOT trigger AppBrain.enterEmergencyMode here because sync failures
         // should never abruptly terminate active audio/video calls.
-        AppLogger.w('ChatSyncEngine: Sync failed for message ${msg.localId}. Isolated from call lifecycle.');
+        AppLogger.w(
+            'ChatSyncEngine: Sync failed for message ${msg.localId}. Isolated from call lifecycle.');
       }
       rethrow;
     }

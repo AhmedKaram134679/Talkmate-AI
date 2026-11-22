@@ -52,7 +52,8 @@ class LocalMessageRepository implements ILocalMessageRepository {
         'upload_progress': message.uploadProgress,
       };
 
-      debugPrint('VIDEO_TRACE_DB_SAVE: messageId=${message.id}, localId=${message.localId}, fileName=${message.originalFileName}, filePath=${message.localFilePath}, status=${message.status.name}, mediaType=${message.type.name}');
+      debugPrint(
+          'VIDEO_TRACE_DB_SAVE: messageId=${message.id}, localId=${message.localId}, fileName=${message.originalFileName}, filePath=${message.localFilePath}, status=${message.status.name}, mediaType=${message.type.name}');
 
       await db.insert(
         'local_messages',
@@ -210,13 +211,14 @@ class LocalMessageRepository implements ILocalMessageRepository {
       // Media tracking fields - CRITICAL for upload persistence (VIDEO_TRACE_DB_LOAD)
       localFilePath: map['local_file_path'] as String?,
       originalFileName: map['original_file_name'] as String?,
-      uploadProgress: map['upload_progress'] != null 
-          ? double.tryParse(map['upload_progress'].toString()) ?? 0.0 
+      uploadProgress: map['upload_progress'] != null
+          ? double.tryParse(map['upload_progress'].toString()) ?? 0.0
           : 0.0,
     );
-    
-    debugPrint('VIDEO_TRACE_DB_LOAD: messageId=${message.id}, localId=${message.localId}, fileName=${message.originalFileName}, filePath=${message.localFilePath}, status=${message.status.name}, mediaType=${message.type.name}');
-    
+
+    debugPrint(
+        'VIDEO_TRACE_DB_LOAD: messageId=${message.id}, localId=${message.localId}, fileName=${message.originalFileName}, filePath=${message.localFilePath}, status=${message.status.name}, mediaType=${message.type.name}');
+
     return message;
   }
 

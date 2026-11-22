@@ -20,7 +20,9 @@ class MediaFileService {
       debugPrint('📂 [MediaFileService] FILE_OPEN_REQUEST: url=$url');
 
       // 1. Check if it's a local path already
-      if (url.startsWith('/') || url.contains(':\\') || url.startsWith('file://')) {
+      if (url.startsWith('/') ||
+          url.contains(':\\') ||
+          url.startsWith('file://')) {
         String cleanPath = url;
         if (url.startsWith('file://')) {
           cleanPath = Uri.parse(url).toFilePath();
@@ -40,7 +42,7 @@ class MediaFileService {
 
       // 2. Check cache
       File? file = await _cacheManager.getCachedFile(url);
-      
+
       if (file == null || !file.existsSync()) {
         debugPrint('📂 [MediaFileService] FILE_DOWNLOAD_START: url=$url');
         file = await _cacheManager.cacheFile(
@@ -51,7 +53,8 @@ class MediaFileService {
       }
 
       if (file != null && file.existsSync()) {
-        debugPrint('📂 [MediaFileService] FILE_DOWNLOAD_SUCCESS: path=${file.path}');
+        debugPrint(
+            '📂 [MediaFileService] FILE_DOWNLOAD_SUCCESS: path=${file.path}');
         await _openLocalFile(file.path);
       } else {
         throw Exception('Could not download or find file');
@@ -71,11 +74,13 @@ class MediaFileService {
       if (result.type == ResultType.done) {
         debugPrint('✅ [MediaFileService] FILE_OPEN_SUCCESS: path=$path');
       } else {
-        debugPrint('❌ [MediaFileService] FILE_OPEN_FAILED: type=${result.type}, message=${result.message}');
+        debugPrint(
+            '❌ [MediaFileService] FILE_OPEN_FAILED: type=${result.type}, message=${result.message}');
         throw Exception('Could not open file: ${result.message}');
       }
     } catch (e) {
-      debugPrint('❌ [MediaFileService] FILE_OPEN_CRITICAL_ERROR: path=$path, error=$e');
+      debugPrint(
+          '❌ [MediaFileService] FILE_OPEN_CRITICAL_ERROR: path=$path, error=$e');
       rethrow;
     }
   }

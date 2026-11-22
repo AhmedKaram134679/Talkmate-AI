@@ -28,7 +28,8 @@ class ChatMessageBubble extends StatelessWidget {
   final TextSpan Function(String, Color,
       {TextStyle? style, Color? highlightColor}) buildHighlightedText;
   final String Function(DateTime) formatTime;
-  final Future<void> Function(String url, String messageId, String chatId) openUrl;
+  final Future<void> Function(String url, String messageId, String chatId)
+      openUrl;
   final String Function(String) inferFileName;
   final String Function(int) formatBytes;
 

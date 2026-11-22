@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:talkmate_ai/data/models/user_model.dart' as user_models;
+import 'package:talkmate_ai/widgets/common/app_avatar.dart';
 
 class UserDisplay {
   static String shortId(String id, {String fallbackLabel = 'User'}) {
@@ -18,13 +19,19 @@ class UserDisplay {
   }
 
   static Widget avatarCircle(
-      {required user_models.AppUser? user, required String userId}) {
+      {required user_models.AppUser? user,
+      required String userId,
+      double radius = 20}) {
     final initials = _initialsFromUser(user) ??
         shortId(userId).characters.take(2).toString();
-    if (user?.photoUrl != null) {
-      return CircleAvatar(backgroundImage: NetworkImage(user!.photoUrl!));
-    }
-    return CircleAvatar(child: Text(initials));
+    return AppAvatar(
+      imageUrl: user?.photoUrl,
+      initials: initials,
+      radius: radius,
+      imageVersion: (user?.avatarRevision ?? 0) > 0
+          ? user!.avatarRevision.toString()
+          : null,
+    );
   }
 
   static String? _initialsFromUser(user_models.AppUser? u) {

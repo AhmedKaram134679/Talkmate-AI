@@ -19,7 +19,9 @@ import 'package:talkmate_ai/controllers/chat_controller.dart';
 import 'package:talkmate_ai/controllers/rooms_controller.dart';
 import 'package:talkmate_ai/core/app_brain/assimilation/engine/sovereign_invitation_service.dart';
 import 'package:talkmate_ai/core/app_brain/assimilation/models/comm_invitation_model.dart';
+import 'package:talkmate_ai/data/models/chat_model.dart' as data_chat_models;
 import 'package:talkmate_ai/data/models/user_model.dart' as data_user_models;
+import 'package:talkmate_ai/data/repositories/contracts/i_chat_repository.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_user_repository.dart';
 import 'package:talkmate_ai/data/services/media_file_service.dart';
 import 'package:talkmate_ai/localization/app_localizations.dart';
@@ -34,6 +36,7 @@ import 'package:talkmate_ai/services/audio/app_audio_service.dart';
 // Phase 6: WebRTC Calling
 import 'package:talkmate_ai/services/call/call_manager.dart';
 import 'package:talkmate_ai/widgets/chat/chat_message_bubble_widget.dart';
+import 'package:talkmate_ai/widgets/common/app_avatar.dart';
 import 'package:talkmate_ai/widgets/communication/presence_indicator_widget.dart';
 import 'package:talkmate_ai/widgets/communication/sovereign_comm_entry_sheet.dart';
 import 'package:talkmate_ai/widgets/emoji_picker_widget.dart';
@@ -80,6 +83,9 @@ class _ChatScreenState extends State<ChatScreen> {
   // Realtime other user status (Phase 4)
   StreamSubscription? _otherUserSub;
   data_user_models.AppUser? _otherUserData;
+  // Realtime group data subscription (Phase 02.1.5)
+  StreamSubscription? _groupChatSub;
+  data_chat_models.Chat? _groupChatData;
   // Audio recording (Phase 6)
   AudioRecorder? _recorder;
   bool _isRecordingAudio = false;
@@ -468,6 +474,56 @@ class _ChatScreenState extends State<ChatScreen> {
       });
     }
 
+    // Watch group metadata (groupName, groupPhotoUrl) for live group synchronization (Phase 02.1.5)
+    if (widget.chat.isGroup && widget.chat.id.isNotEmpty) {
+      Get.find<IChatRepository>().getById(widget.chat.id).then((initialGroup) {
+        if (mounted && initialGroup != null) {
+          setState(() {
+            // Apply initial getById only if revision or timestamp is newer or equal
+            if (_groupChatData == null) {
+              _groupChatData = initialGroup;
+            } else if (initialGroup.groupPhotoRevision >
+                _groupChatData!.groupPhotoRevision) {
+              _groupChatData = initialGroup;
+            } else if (initialGroup.groupPhotoRevision ==
+                _groupChatData!.groupPhotoRevision) {
+              if (_groupChatData!.updatedAt == null ||
+                  (initialGroup.updatedAt != null &&
+                      !initialGroup.updatedAt!
+                          .isBefore(_groupChatData!.updatedAt!))) {
+                _groupChatData = initialGroup;
+              }
+            }
+          });
+        }
+      }).catchError((e) {
+        debugPrint('initial getById group chat failed: $e');
+      });
+
+      _groupChatSub =
+          Get.find<IChatRepository>().watchById(widget.chat.id).listen((group) {
+        if (!mounted || group == null) return;
+        setState(() {
+          // Revision-based authoritative ordering: higher revision wins
+          if (_groupChatData == null) {
+            _groupChatData = group;
+          } else if (group.groupPhotoRevision >
+              _groupChatData!.groupPhotoRevision) {
+            _groupChatData = group;
+          } else if (group.groupPhotoRevision ==
+              _groupChatData!.groupPhotoRevision) {
+            if (_groupChatData!.updatedAt == null ||
+                group.updatedAt == null ||
+                !group.updatedAt!.isBefore(_groupChatData!.updatedAt!)) {
+              _groupChatData = group;
+            }
+          }
+        });
+      }, onError: (e) {
+        debugPrint('watch group chat failed: $e');
+      });
+    }
+
     // Handle autoStartCall if requested
     if (widget.autoStartCall) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -484,6 +540,9 @@ class _ChatScreenState extends State<ChatScreen> {
     _typingDebounce?.cancel();
     try {
       _otherUserSub?.cancel();
+    } catch (_) {}
+    try {
+      _groupChatSub?.cancel();
     } catch (_) {}
     super.dispose();
   }
@@ -830,8 +889,12 @@ class _ChatScreenState extends State<ChatScreen> {
                         children: [
                           Flexible(
                             child: Text(
-                              _currentChat
-                                  .getDisplayName(AppLocalizations.of(context)),
+                              _currentChat.isGroup
+                                  ? (_groupChatData?.groupName ??
+                                      _currentChat.getDisplayName(
+                                          AppLocalizations.of(context)))
+                                  : _currentChat.getDisplayName(
+                                      AppLocalizations.of(context)),
                               style: const TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w700,
@@ -940,33 +1003,38 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _buildUserAvatar() {
-    if (widget.otherUser?.profilePicture != null) {
-      return CircleAvatar(
-        radius: 20,
-        backgroundImage: AssetImage(widget.otherUser!.profilePicture!),
-        onBackgroundImageError: (exception, stackTrace) {},
-        child: widget.otherUser?.profilePicture == null
-            ? _buildDefaultAvatar()
-            : null,
-      );
-    }
-    return _buildDefaultAvatar();
-  }
+    // Determine avatar URL: check live group data for groups, or other user profile for individuals
+    final avatarUrl = _currentChat.isGroup
+        ? ((_groupChatData?.groupPhotoUrl != null &&
+                _groupChatData!.groupPhotoUrl!.isNotEmpty)
+            ? _groupChatData!.groupPhotoUrl
+            : _currentChat.avatar)
+        : ((_otherUserData?.photoUrl != null &&
+                _otherUserData!.photoUrl!.isNotEmpty)
+            ? _otherUserData!.photoUrl
+            : (widget.otherUser?.profilePicture ?? _currentChat.avatar));
 
-  Widget _buildDefaultAvatar() {
-    return CircleAvatar(
+    final displayName = _currentChat.isGroup
+        ? (_groupChatData?.groupName ??
+            _currentChat.getDisplayName(AppLocalizations.of(context)))
+        : _currentChat.getDisplayName(AppLocalizations.of(context));
+
+    final initial = widget.otherUser?.initials ??
+        (displayName.isNotEmpty ? displayName[0].toUpperCase() : null);
+
+    return AppAvatar(
+      imageUrl: avatarUrl,
+      initials: initial,
       radius: 20,
-      backgroundColor: Theme.of(context).primaryColor,
-      child: Text(
-        widget.otherUser?.initials ??
-            _currentChat
-                .getDisplayName(AppLocalizations.of(context))[0]
-                .toUpperCase(),
-        style: const TextStyle(
-          color: Colors.white,
-          fontWeight: FontWeight.bold,
-        ),
-      ),
+      imageVersion: _currentChat.isGroup
+          ? ((_groupChatData?.groupPhotoRevision ?? 0) > 0
+              ? _groupChatData!.groupPhotoRevision.toString()
+              : null)
+          : ((_otherUserData?.avatarRevision ?? 0) > 0
+              ? _otherUserData!.avatarRevision.toString()
+              : null),
+      defaultIcon:
+          _currentChat.isGroup ? Icons.groups_rounded : Icons.person_rounded,
     );
   }
 
@@ -1006,13 +1074,15 @@ class _ChatScreenState extends State<ChatScreen> {
             final activeIds = messages.map((m) => m.id).toSet();
             _messageKeys.removeWhere((id, _) => !activeIds.contains(id));
             if (_messageKeys.length > 200) {
-              final keysToRemove = _messageKeys.keys.take(_messageKeys.length - 150).toList();
+              final keysToRemove =
+                  _messageKeys.keys.take(_messageKeys.length - 150).toList();
               for (final k in keysToRemove) {
                 _messageKeys.remove(k);
               }
             }
           }
-          final messageKey = _messageKeys.putIfAbsent(message.id, () => GlobalKey());
+          final messageKey =
+              _messageKeys.putIfAbsent(message.id, () => GlobalKey());
 
           final content = Column(
             key: messageKey,
@@ -2608,13 +2678,14 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _buildAvatar({String? photoUrl, String? name}) {
-    if (photoUrl != null && photoUrl.isNotEmpty) {
-      return CircleAvatar(backgroundImage: NetworkImage(photoUrl));
-    }
     final initial = (name?.isNotEmpty == true)
         ? name!.trim().characters.first.toUpperCase()
-        : '?';
-    return CircleAvatar(child: Text(initial));
+        : null;
+    return AppAvatar(
+      imageUrl: photoUrl,
+      initials: initial,
+      radius: 20,
+    );
   }
 
   bool _hasMatchNormalized(String text, String query) {

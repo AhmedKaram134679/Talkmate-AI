@@ -45,7 +45,7 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   final startTime = DateTime.now();
-  
+
   // Initialize Deep Link diagnostic logger safely
   try {
     await DeepLinkLogger.initialize();
@@ -81,11 +81,15 @@ void main() async {
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                const Icon(Icons.error_outline_rounded, color: Colors.redAccent, size: 64),
+                const Icon(Icons.error_outline_rounded,
+                    color: Colors.redAccent, size: 64),
                 const SizedBox(height: 16),
                 const Text(
                   'Initialization Failed',
-                  style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 20,
+                      fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 8),
                 Text(
@@ -253,7 +257,7 @@ class TalkMateApp extends StatelessWidget {
             DeepLinkLogger.log('FIRST_FRAME_RENDERED - navigator ready');
             DeepLinkQueue().markAppReady();
           });
-          
+
           return MainWrapper(child: child ?? const SizedBox());
         },
 

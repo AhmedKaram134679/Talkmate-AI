@@ -44,7 +44,8 @@ class LinkPreviewService {
 
   static const _cacheKeyPrefix = 'link_preview_cache_';
   static const int _maxResponseBytes = 64 * 1024; // 64 KB limit for HTML
-  static const int _maxImageBytes = 256 * 1024; // 256 KB limit for Open Graph preview images
+  static const int _maxImageBytes =
+      256 * 1024; // 256 KB limit for Open Graph preview images
   static const int _maxRedirects = 3;
   static const Duration _connectTimeout = Duration(seconds: 4);
   static const Duration _totalTimeout = Duration(seconds: 8);
@@ -218,8 +219,10 @@ class LinkPreviewService {
       final directIp = InternetAddress.tryParse(targetHost);
       if (directIp != null) {
         if (isPrivateOrLocalAddress(directIp)) {
-          throw SocketException('Access to private/local address is forbidden: $directIp',
-              address: directIp, port: targetPort);
+          throw SocketException(
+              'Access to private/local address is forbidden: $directIp',
+              address: directIp,
+              port: targetPort);
         }
         pinnedIp = directIp;
       } else {
@@ -229,7 +232,9 @@ class LinkPreviewService {
         );
 
         if (addresses.isEmpty) {
-          throw SocketException('DNS resolution failed or timed out for $targetHost', port: targetPort);
+          throw SocketException(
+              'DNS resolution failed or timed out for $targetHost',
+              port: targetPort);
         }
 
         // Validate all resolved addresses; reject if any forbidden destination is present
@@ -322,7 +327,8 @@ class LinkPreviewService {
         final resolvedImageUri = initialUri.resolve(image);
         if (await isSafeTarget(resolvedImageUri)) {
           // Fetch image bytes securely through same protected pipeline with shared deadline
-          imageBytes = await _fetchImageBytesSecurely(resolvedImageUri, stopwatch);
+          imageBytes =
+              await _fetchImageBytesSecurely(resolvedImageUri, stopwatch);
         } else {
           image = null;
         }
@@ -352,14 +358,17 @@ class LinkPreviewService {
 
   /// Securely fetch HTML using connection-time IP pinning, strict streaming cancellation,
   /// strict Content-Type checks, and redirect revalidation.
-  Future<String?> _fetchHtmlSecurely(Uri initialUri, Stopwatch stopwatch) async {
+  Future<String?> _fetchHtmlSecurely(
+      Uri initialUri, Stopwatch stopwatch) async {
     HttpClient? client;
     StreamSubscription<List<int>>? subscription;
     try {
       final remainingInitial = _totalTimeout - stopwatch.elapsed;
       if (remainingInitial <= Duration.zero) return null;
 
-      final connectTimeout = remainingInitial < _connectTimeout ? remainingInitial : _connectTimeout;
+      final connectTimeout = remainingInitial < _connectTimeout
+          ? remainingInitial
+          : _connectTimeout;
       client = _createPinningClient(connectTimeout);
 
       Uri currentUri = initialUri;
@@ -384,12 +393,15 @@ class LinkPreviewService {
         final remaining = _totalTimeout - stopwatch.elapsed;
         if (remaining <= Duration.zero) return null;
 
-        final stepTimeout = remaining < _connectTimeout ? remaining : _connectTimeout;
+        final stepTimeout =
+            remaining < _connectTimeout ? remaining : _connectTimeout;
 
         final request = await client.getUrl(currentUri).timeout(stepTimeout);
         request.followRedirects = false; // Handle redirects manually
-        request.headers.set(HttpHeaders.acceptHeader, 'text/html, application/xhtml+xml');
-        request.headers.set(HttpHeaders.userAgentHeader, 'TalkMate-LinkPreview/1.0');
+        request.headers
+            .set(HttpHeaders.acceptHeader, 'text/html, application/xhtml+xml');
+        request.headers
+            .set(HttpHeaders.userAgentHeader, 'TalkMate-LinkPreview/1.0');
 
         final response = await request.close().timeout(stepTimeout);
 
@@ -506,14 +518,17 @@ class LinkPreviewService {
   }
 
   /// Securely fetch preview image bytes with connection-time IP pinning, size caps, and cancellation
-  Future<Uint8List?> _fetchImageBytesSecurely(Uri initialUri, Stopwatch stopwatch) async {
+  Future<Uint8List?> _fetchImageBytesSecurely(
+      Uri initialUri, Stopwatch stopwatch) async {
     HttpClient? client;
     StreamSubscription<List<int>>? subscription;
     try {
       final remainingInitial = _totalTimeout - stopwatch.elapsed;
       if (remainingInitial <= Duration.zero) return null;
 
-      final connectTimeout = remainingInitial < _connectTimeout ? remainingInitial : _connectTimeout;
+      final connectTimeout = remainingInitial < _connectTimeout
+          ? remainingInitial
+          : _connectTimeout;
       client = _createPinningClient(connectTimeout);
 
       Uri currentUri = initialUri;
@@ -538,12 +553,15 @@ class LinkPreviewService {
         final remaining = _totalTimeout - stopwatch.elapsed;
         if (remaining <= Duration.zero) return null;
 
-        final stepTimeout = remaining < _connectTimeout ? remaining : _connectTimeout;
+        final stepTimeout =
+            remaining < _connectTimeout ? remaining : _connectTimeout;
 
         final request = await client.getUrl(currentUri).timeout(stepTimeout);
         request.followRedirects = false;
-        request.headers.set(HttpHeaders.acceptHeader, 'image/jpeg, image/png, image/webp, image/gif');
-        request.headers.set(HttpHeaders.userAgentHeader, 'TalkMate-LinkPreview/1.0');
+        request.headers.set(HttpHeaders.acceptHeader,
+            'image/jpeg, image/png, image/webp, image/gif');
+        request.headers
+            .set(HttpHeaders.userAgentHeader, 'TalkMate-LinkPreview/1.0');
 
         final response = await request.close().timeout(stepTimeout);
 

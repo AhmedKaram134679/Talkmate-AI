@@ -146,15 +146,21 @@ class AppConfig {
     final errStr = error.toString().toLowerCase();
 
     // Must be auth/JWT session expiration or token rejection
-    final isAuthStale = (errStr.contains('jwt') && (errStr.contains('expired') || errStr.contains('invalid') || errStr.contains('claim'))) ||
-        (errStr.contains('unauthorized') && (errStr.contains('401') || errStr.contains('auth'))) ||
+    final isAuthStale = (errStr.contains('jwt') &&
+            (errStr.contains('expired') ||
+                errStr.contains('invalid') ||
+                errStr.contains('claim'))) ||
+        (errStr.contains('unauthorized') &&
+            (errStr.contains('401') || errStr.contains('auth'))) ||
         errStr.contains('token has expired') ||
         errStr.contains('invalid refresh token') ||
         errStr.contains('session from storage has expired');
 
     // Supabase realtime channel auth drop
     final isRealtimeAuthDrop = errStr.contains('channelerror') &&
-        (errStr.contains('access token') || errStr.contains('unauthorized') || errStr.contains('jwt'));
+        (errStr.contains('access token') ||
+            errStr.contains('unauthorized') ||
+            errStr.contains('jwt'));
 
     return isAuthStale || isRealtimeAuthDrop;
   }

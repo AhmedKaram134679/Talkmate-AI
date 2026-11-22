@@ -43,7 +43,7 @@ class PlatformService extends GetxService {
 
   void _initDeepLinks() {
     DeepLinkLogger.log('DEEP_LINK_INIT_STARTED');
-    
+
     try {
       // Check initial link if app was opened by a link
       DeepLinkLogger.log('REQUESTING_INITIAL_LINK');
@@ -70,7 +70,7 @@ class PlatformService extends GetxService {
           debugPrint('Deep Link Error: $err');
         },
       );
-      
+
       DeepLinkLogger.log('DEEP_LINK_INIT_COMPLETE');
     } catch (e, stackTrace) {
       DeepLinkLogger.logException('_initDeepLinks', e, stackTrace: stackTrace);
@@ -90,7 +90,8 @@ class PlatformService extends GetxService {
     // Prevent duplicate processing of the same Deep Link
     final uriString = uri.toString();
     if (_lastProcessedDeepLink == uriString) {
-      DeepLinkLogger.log('DUPLICATE_DEEP_LINK_SKIPPED - same URI processed recently');
+      DeepLinkLogger.log(
+          'DUPLICATE_DEEP_LINK_SKIPPED - same URI processed recently');
       return;
     }
     _lastProcessedDeepLink = uriString;
@@ -135,37 +136,45 @@ class PlatformService extends GetxService {
 
       // RESET_PASSWORD route: talkmate://auth/reset-password?code=xxx
       DeepLinkLogger.logDecision('RESET_PASSWORD_ROUTE');
-      if (host == 'auth' && pathSegments.isNotEmpty && pathSegments.first == 'reset-password') {
+      if (host == 'auth' &&
+          pathSegments.isNotEmpty &&
+          pathSegments.first == 'reset-password') {
         DeepLinkLogger.logMatched('RESET_PASSWORD_ROUTE');
-        
+
         // Extract recovery code from query parameters (PKCE flow)
         final recoveryCode = uri.queryParameters['code'];
         if (recoveryCode != null && recoveryCode.isNotEmpty) {
           DeepLinkLogger.log('RECOVERY_CODE_DETECTED');
           DeepLinkLogger.logNavigation('RESET_PASSWORD_SCREEN');
-          
+
           try {
             _navigateToResetPasswordWithCodeExchange(recoveryCode);
           } catch (e, st) {
-            DeepLinkLogger.logNavigationFailure('RESET_PASSWORD_SCREEN', e.toString());
-            DeepLinkLogger.logException('RESET_PASSWORD_NAVIGATION', e, stackTrace: st);
+            DeepLinkLogger.logNavigationFailure(
+                'RESET_PASSWORD_SCREEN', e.toString());
+            DeepLinkLogger.logException('RESET_PASSWORD_NAVIGATION', e,
+                stackTrace: st);
           }
         } else {
-          DeepLinkLogger.log('✗ RESET_PASSWORD_NO_CODE - code parameter missing');
+          DeepLinkLogger.log(
+              '✗ RESET_PASSWORD_NO_CODE - code parameter missing');
           DeepLinkLogger.logNavigation('RESET_PASSWORD_SCREEN');
-          
+
           try {
             _navigateToResetPassword();
           } catch (e, st) {
-            DeepLinkLogger.logNavigationFailure('RESET_PASSWORD_SCREEN', e.toString());
-            DeepLinkLogger.logException('RESET_PASSWORD_NAVIGATION', e, stackTrace: st);
+            DeepLinkLogger.logNavigationFailure(
+                'RESET_PASSWORD_SCREEN', e.toString());
+            DeepLinkLogger.logException('RESET_PASSWORD_NAVIGATION', e,
+                stackTrace: st);
           }
         }
         return;
       }
 
       // No matching route
-      DeepLinkLogger.log('✗ NO_MATCHING_ROUTE for scheme=$scheme, host=$host, path=$path');
+      DeepLinkLogger.log(
+          '✗ NO_MATCHING_ROUTE for scheme=$scheme, host=$host, path=$path');
     } catch (e, stackTrace) {
       DeepLinkLogger.logException('_handleUri', e, stackTrace: stackTrace);
       debugPrint('Error handling Deep Link: $e');
@@ -180,12 +189,12 @@ class PlatformService extends GetxService {
           chatController.activeChats.firstWhereOrNull((c) => c.id == chatId);
       if (chat != null) {
         DeepLinkLogger.log('CHAT_FOUND - attempting navigation');
-        
+
         final isQueued = DeepLinkQueue().queueNavigation(
           routeName: '/chat',
           arguments: {'chat': chat},
         );
-        
+
         if (!isQueued) {
           // Navigation executed immediately
           DeepLinkLogger.log('✓ CHAT_NAVIGATION_EXECUTED');
@@ -202,15 +211,16 @@ class PlatformService extends GetxService {
 
   void _navigateToResetPassword() {
     DeepLinkLogger.log('_navigateToResetPassword CALLED');
-    DeepLinkLogger.log('ARCHITECTURAL_RULE: No Supabase checks in Deep Link layer');
-    
+    DeepLinkLogger.log(
+        'ARCHITECTURAL_RULE: No Supabase checks in Deep Link layer');
+
     try {
       DeepLinkLogger.log('QUEUEING_NAVIGATION to /auth/reset-password');
-      
+
       final isQueued = DeepLinkQueue().queueNavigation(
         routeName: '/auth/reset-password',
       );
-      
+
       if (!isQueued) {
         // Navigation executed immediately
         DeepLinkLogger.log('✓ RESET_PASSWORD_NAVIGATION_EXECUTED_IMMEDIATELY');
@@ -218,28 +228,31 @@ class PlatformService extends GetxService {
         DeepLinkLogger.log('✓ RESET_PASSWORD_NAVIGATION_QUEUED');
       }
     } catch (e, st) {
-      DeepLinkLogger.logException('_navigateToResetPassword', e, stackTrace: st);
+      DeepLinkLogger.logException('_navigateToResetPassword', e,
+          stackTrace: st);
       DeepLinkLogger.log('✗ RESET_PASSWORD_NAVIGATION_FAILED: ${e.toString()}');
       debugPrint('Error navigating to Reset Password: $e');
     }
   }
 
-    /// Exchange PKCE recovery code for session, then navigate to reset password screen
+  /// Exchange PKCE recovery code for session, then navigate to reset password screen
   Future<void> _navigateToResetPasswordWithCodeExchange(String code) async {
     DeepLinkLogger.log('_navigateToResetPasswordWithCodeExchange CALLED');
-    DeepLinkLogger.log('ARCHITECTURAL_RULE: No Supabase code exchange in Deep Link layer');
-    
+    DeepLinkLogger.log(
+        'ARCHITECTURAL_RULE: No Supabase code exchange in Deep Link layer');
+
     try {
       // ⚠️ CRITICAL: Pass recovery code to screen, NOT exchange here.
       // All PKCE logic moved to ResetPasswordScreen.initState()
-      DeepLinkLogger.log('RECOVERY_CODE_RECEIVED - passing to ResetPasswordScreen');
-      
+      DeepLinkLogger.log(
+          'RECOVERY_CODE_RECEIVED - passing to ResetPasswordScreen');
+
       // Queue navigation with recovery code parameter
       final isQueued = DeepLinkQueue().queueNavigation(
         routeName: '/auth/reset-password',
         arguments: {'recoveryCode': code},
       );
-      
+
       if (!isQueued) {
         // Navigation executed immediately
         DeepLinkLogger.log('✓ RESET_PASSWORD_NAVIGATION_EXECUTED_WITH_CODE');
@@ -248,7 +261,8 @@ class PlatformService extends GetxService {
       }
     } catch (e, st) {
       DeepLinkLogger.log('✗ NAVIGATION_QUEUE_FAILED: ${e.toString()}');
-      DeepLinkLogger.logException('_navigateToResetPasswordWithCodeExchange', e, stackTrace: st);
+      DeepLinkLogger.logException('_navigateToResetPasswordWithCodeExchange', e,
+          stackTrace: st);
       debugPrint('Error queuing Reset Password with code: $e\nStackTrace: $st');
     }
   }
@@ -299,7 +313,8 @@ class PlatformService extends GetxService {
     final context = Get.context;
     if (context == null) return;
     final l10n = AppLocalizations.of(context);
-    final chatController = Get.isRegistered<ChatController>() ? ChatController.to : null;
+    final chatController =
+        Get.isRegistered<ChatController>() ? ChatController.to : null;
     if (chatController == null) return;
 
     final chats = chatController.chats;
@@ -335,7 +350,9 @@ class PlatformService extends GetxService {
                     final chat = chats[index];
                     return ListTile(
                       leading: CircleAvatar(
-                        child: Text(chat.getDisplayName(l10n).characters.firstOrNull ?? '?'),
+                        child: Text(
+                            chat.getDisplayName(l10n).characters.firstOrNull ??
+                                '?'),
                       ),
                       title: Text(
                         chat.getDisplayName(l10n),

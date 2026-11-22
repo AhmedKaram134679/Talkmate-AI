@@ -1222,8 +1222,7 @@ class WebRTCConnectionManager {
               streams: [localStream!],
             ),
           );
-          debugPrint(
-              '➕ [P5] Added SendRecv video transceiver (${entry.key}).');
+          debugPrint('➕ [P5] Added SendRecv video transceiver (${entry.key}).');
         }
       } catch (e) {
         debugPrint('⚠️ [P5] upgradeVideoForPeers error (${entry.key}): $e');

@@ -5,19 +5,23 @@ void main() {
   group('Unit: WebRTC SovereignPeer Lifecycle & State Transitions', () {
     test('Initial sovereign peer state transition to idle', () {
       // Test CallState enum definitions and transition progression
-      expect(CallState.values, containsAll([
-        CallState.idle,
-        CallState.initializing,
-        CallState.negotiating,
-        CallState.connected,
-        CallState.mediaFlowing,
-        CallState.answering,
-        CallState.disposing,
-        CallState.closed,
-      ]));
+      expect(
+          CallState.values,
+          containsAll([
+            CallState.idle,
+            CallState.initializing,
+            CallState.negotiating,
+            CallState.connected,
+            CallState.mediaFlowing,
+            CallState.answering,
+            CallState.disposing,
+            CallState.closed,
+          ]));
     });
 
-    test('State progression sequence conforms to enterprise connection life-cycle', () {
+    test(
+        'State progression sequence conforms to enterprise connection life-cycle',
+        () {
       CallState currentState = CallState.idle;
 
       // 1. Initializing

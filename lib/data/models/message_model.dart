@@ -11,7 +11,15 @@ enum MessageType {
   contact
 }
 
-enum MessageStatus { pending, sent, delivered, read, failed, uploading, uploaded }
+enum MessageStatus {
+  pending,
+  sent,
+  delivered,
+  read,
+  failed,
+  uploading,
+  uploaded
+}
 
 class Message {
   final String id;
@@ -33,7 +41,7 @@ class Message {
       localId; // Client-generated ID for idempotency and offline tracking
   final String? replyToMessageId;
   final String? deletedByName;
-  
+
   // Media tracking fields - CRITICAL for upload persistence (VIDEO_TRACE_*)
   final String? localFilePath;
   final String? originalFileName;
@@ -134,9 +142,13 @@ class Message {
       replyToMessageId: json['reply_to_message_id']?.toString(),
       deletedByName: json['deleted_by_name']?.toString(),
       // Media tracking fields - CRITICAL for upload persistence (VIDEO_TRACE_DB_LOAD)
-      localFilePath: json['local_file_path']?.toString() ?? json['localFilePath']?.toString(),
-      originalFileName: json['original_file_name']?.toString() ?? json['originalFileName']?.toString(),
-      uploadProgress: json['upload_progress'] != null ? double.tryParse(json['upload_progress'].toString()) ?? 0.0 : 0.0,
+      localFilePath: json['local_file_path']?.toString() ??
+          json['localFilePath']?.toString(),
+      originalFileName: json['original_file_name']?.toString() ??
+          json['originalFileName']?.toString(),
+      uploadProgress: json['upload_progress'] != null
+          ? double.tryParse(json['upload_progress'].toString()) ?? 0.0
+          : 0.0,
     );
   }
 

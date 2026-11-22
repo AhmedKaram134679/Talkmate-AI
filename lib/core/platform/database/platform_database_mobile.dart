@@ -21,7 +21,8 @@ class MobileDatabase implements PlatformDatabase {
             debugPrint('sqlite3.dll load warning: $e');
             try {
               // Try looking in the current directory as fallback
-              return DynamicLibrary.open('${Directory.current.path}\\sqlite3.dll');
+              return DynamicLibrary.open(
+                  '${Directory.current.path}\\sqlite3.dll');
             } catch (_) {
               // Rethrow the original exception if fallback fails
               rethrow;

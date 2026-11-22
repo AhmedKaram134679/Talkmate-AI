@@ -21,6 +21,7 @@ import '../controllers/language_controller.dart';
 import '../controllers/notification_controller.dart';
 import '../controllers/theme_controller.dart';
 import '../core/communication/communication_controller.dart';
+import '../widgets/common/app_avatar.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
@@ -80,25 +81,12 @@ class SettingsScreen extends StatelessWidget {
               const SizedBox(height: 16),
               Row(
                 children: [
-                  CircleAvatar(
-                    radius: 30,
-                    backgroundColor:
-                        Theme.of(context).colorScheme.primaryContainer,
-                    backgroundImage: authController.userPhoto.isNotEmpty
-                        ? NetworkImage(authController.userPhoto)
-                        : null,
-                    child: authController.userPhoto.isEmpty
-                        ? Text(
-                            authController.user?.initials ?? 'U',
-                            style: TextStyle(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onPrimaryContainer,
-                              fontSize: 24,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          )
-                        : null,
+                  Obx(
+                    () => AppAvatar(
+                      imageUrl: authController.userPhoto,
+                      initials: authController.user?.initials ?? 'U',
+                      radius: 30,
+                    ),
                   ),
                   const SizedBox(width: 16),
                   Expanded(

@@ -9,7 +9,8 @@ void main() {
     const senderId = 'u1';
 
     test('sendMessage returns created message', () async {
-      final m = await repo.sendMessage(chatId: chatId, senderId: senderId, text: 'hi');
+      final m = await repo.sendMessage(
+          chatId: chatId, senderId: senderId, text: 'hi');
       expect(m.id, isNotEmpty);
       expect(m.chatId, chatId);
       expect(m.senderId, senderId);
@@ -23,7 +24,8 @@ void main() {
       final sub = repo.watchChatMessages(chatId).listen(messages.add);
       addTearDown(sub.cancel);
 
-      final m1 = await repo.sendMessage(chatId: chatId, senderId: senderId, text: 'hello');
+      final m1 = await repo.sendMessage(
+          chatId: chatId, senderId: senderId, text: 'hello');
       await Future<void>.delayed(const Duration(milliseconds: 10));
       expect(messages.isNotEmpty, true);
       expect(messages.last.any((e) => e.id == m1.id), true);

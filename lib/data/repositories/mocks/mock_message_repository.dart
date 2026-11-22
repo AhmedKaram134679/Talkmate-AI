@@ -79,6 +79,34 @@ class MockMessageRepository implements IMessageRepository {
   }
 
   @override
+  Future<List<Message>> fetchMessagesAfter({
+    required String chatId,
+    DateTime? afterCreatedAt,
+    String? afterMessageId,
+    int limit = 100,
+  }) async {
+    final all = _messages[chatId] ?? [];
+    final filtered = all.where((m) {
+      if (afterCreatedAt == null) return true;
+      if (m.createdAt.isAfter(afterCreatedAt)) return true;
+      if (m.createdAt.isAtSameMomentAs(afterCreatedAt)) {
+        if (afterMessageId != null) {
+          return m.id.compareTo(afterMessageId) > 0;
+        }
+      }
+      return false;
+    }).toList();
+
+    filtered.sort((a, b) {
+      final comp = a.createdAt.compareTo(b.createdAt);
+      if (comp != 0) return comp;
+      return a.id.compareTo(b.id);
+    });
+
+    return filtered.take(limit).toList();
+  }
+
+  @override
   Future<void> updateStatus(
       String chatId, String messageId, MessageStatus status) async {
     final list = _messages[chatId];

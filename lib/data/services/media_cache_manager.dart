@@ -18,19 +18,19 @@ class MediaCacheConfig {
 /// Main media cache manager coordinating all cache operations
 class MediaCacheManager {
   static final MediaCacheManager _instance = MediaCacheManager._internal();
-  
+
   factory MediaCacheManager() {
     return _instance;
   }
-  
+
   MediaCacheManager._internal();
-  
+
   late CacheManager _imageCache;
   late CacheManager _audioCache;
   late CacheManager _videoCache;
   late CacheManager _fileCache;
   final SqliteDatabaseService _db = SqliteDatabaseService();
-  
+
   /// Initialize cache managers
   Future<void> initialize() async {
     try {
@@ -44,7 +44,7 @@ class MediaCacheManager {
           ),
         ),
       );
-      
+
       _audioCache = CacheManager(
         Config(
           MediaCacheConfig.audioCacheKey,
@@ -55,7 +55,7 @@ class MediaCacheManager {
           ),
         ),
       );
-      
+
       _videoCache = CacheManager(
         Config(
           MediaCacheConfig.videoCacheKey,
@@ -77,7 +77,7 @@ class MediaCacheManager {
           ),
         ),
       );
-      
+
       debugPrint('✅ [MediaCacheManager] Cache managers initialized');
     } catch (e, st) {
       debugPrint('❌ [MediaCacheManager] Initialization failed: $e');
@@ -97,7 +97,7 @@ class MediaCacheManager {
       debugPrint('📂 [MediaCacheManager] CACHE_FILE_START: url=$url');
       // Download and cache
       final file = await _fileCache.getSingleFile(url);
-      
+
       // Track in database
       await _db.insertCachedMedia(
         id: '${messageId}_file',
@@ -107,7 +107,7 @@ class MediaCacheManager {
         fileSizeBytes: await file.length(),
         expiresAt: DateTime.now().add(MediaCacheConfig.cacheExpiration),
       );
-      
+
       debugPrint('✅ [MediaCacheManager] CACHE_FILE_SUCCESS: path=${file.path}');
       await _enforceQuota();
       return file;
@@ -117,7 +117,7 @@ class MediaCacheManager {
       return null;
     }
   }
-  
+
   /// Cache image file
   Future<File?> cacheImage({
     required String url,
@@ -128,7 +128,7 @@ class MediaCacheManager {
     try {
       // Download and cache
       final file = await _imageCache.getSingleFile(url);
-      
+
       // Track in database using SqliteDatabaseService
       await _db.insertCachedMedia(
         id: '${messageId}_image',
@@ -138,7 +138,7 @@ class MediaCacheManager {
         fileSizeBytes: await file.length(),
         expiresAt: DateTime.now().add(MediaCacheConfig.cacheExpiration),
       );
-      
+
       await _enforceQuota();
       return file;
     } catch (e, st) {
@@ -147,7 +147,7 @@ class MediaCacheManager {
       return null;
     }
   }
-  
+
   /// Cache audio file
   Future<File?> cacheAudio({
     required String url,
@@ -157,7 +157,7 @@ class MediaCacheManager {
     try {
       // Download and cache
       final file = await _audioCache.getSingleFile(url);
-      
+
       // Track in database using SqliteDatabaseService
       await _db.insertCachedMedia(
         id: '${messageId}_audio',
@@ -167,7 +167,7 @@ class MediaCacheManager {
         fileSizeBytes: await file.length(),
         expiresAt: DateTime.now().add(MediaCacheConfig.cacheExpiration),
       );
-      
+
       await _enforceQuota();
       return file;
     } catch (e, st) {
@@ -176,7 +176,7 @@ class MediaCacheManager {
       return null;
     }
   }
-  
+
   /// Cache video file
   Future<File?> cacheVideo({
     required String url,
@@ -186,7 +186,7 @@ class MediaCacheManager {
     try {
       // Download and cache
       final file = await _videoCache.getSingleFile(url);
-      
+
       // Track in database using SqliteDatabaseService
       await _db.insertCachedMedia(
         id: '${messageId}_video',
@@ -196,7 +196,7 @@ class MediaCacheManager {
         fileSizeBytes: await file.length(),
         expiresAt: DateTime.now().add(MediaCacheConfig.cacheExpiration),
       );
-      
+
       await _enforceQuota();
       return file;
     } catch (e, st) {
@@ -205,7 +205,7 @@ class MediaCacheManager {
       return null;
     }
   }
-  
+
   /// Get cached file by URL
   Future<File?> getCachedFile(String url) async {
     try {
@@ -225,7 +225,7 @@ class MediaCacheManager {
       return null;
     }
   }
-  
+
   /// Clear expired cache and enforce quota
   Future<void> _enforceQuota() async {
     try {
@@ -240,7 +240,7 @@ class MediaCacheManager {
       debugPrint('❌ [MediaCacheManager] Stacktrace: $st');
     }
   }
-  
+
   /// LRU cache cleanup
   Future<void> _cleanLRU(int currentSize) async {
     try {
@@ -253,32 +253,34 @@ class MediaCacheManager {
       debugPrint('❌ [MediaCacheManager] Stacktrace: $st');
     }
   }
-  
+
   /// Clear all cache
   Future<void> clearAllCache() async {
     try {
       await _imageCache.emptyCache();
       await _audioCache.emptyCache();
       await _videoCache.emptyCache();
-      
+
       await _db.cleanExpiredCache();
-      
+
       debugPrint('✅ [MediaCacheManager] All cache cleared');
     } catch (e, st) {
       debugPrint('❌ [MediaCacheManager] Cache clearing failed: $e');
       debugPrint('❌ [MediaCacheManager] Stacktrace: $st');
     }
   }
-  
+
   /// Get cache statistics
   Future<Map<String, dynamic>> getCacheStats() async {
     try {
       final totalSize = await _db.getCacheSizeBytes();
-      
+
       return {
         'totalSize': totalSize,
         'totalSizeMB': totalSize / (1024 * 1024),
-        'quotaPercentage': (totalSize / MediaCacheConfig.maxCacheSizeBytes * 100).toStringAsFixed(2),
+        'quotaPercentage':
+            (totalSize / MediaCacheConfig.maxCacheSizeBytes * 100)
+                .toStringAsFixed(2),
       };
     } catch (e) {
       debugPrint('❌ [MediaCacheManager] Failed to get cache stats: $e');
@@ -295,15 +297,17 @@ class MediaCacheManager {
       }
 
       final appDir = await getApplicationDocumentsDirectory();
-      
+
       // Diagnostic check: verify directory permissions
       try {
         final testFile = File(p.join(appDir.path, '.write_test'));
         await testFile.writeAsString('test');
         await testFile.delete();
-        debugPrint('ℹ️ [MediaCacheManager] App documents directory permissions verified (read/write OK) at: ${appDir.path}');
+        debugPrint(
+            'ℹ️ [MediaCacheManager] App documents directory permissions verified (read/write OK) at: ${appDir.path}');
       } catch (e) {
-        debugPrint('⚠️ [MediaCacheManager] App documents directory permission test failed: $e');
+        debugPrint(
+            '⚠️ [MediaCacheManager] App documents directory permission test failed: $e');
       }
 
       final permanentDir = Directory(p.join(appDir.path, 'media'));
@@ -313,21 +317,24 @@ class MediaCacheManager {
 
       final fileExt = p.extension(tempPath);
       final newPath = p.join(permanentDir.path, '$messageId$fileExt');
-      
+
       File permanentFile;
       try {
         permanentFile = await file.copy(newPath);
       } catch (copyErr) {
-        debugPrint('⚠️ [MediaCacheManager] Standard file.copy failed: $copyErr. Falling back to byte copy...');
+        debugPrint(
+            '⚠️ [MediaCacheManager] Standard file.copy failed: $copyErr. Falling back to byte copy...');
         final bytes = await file.readAsBytes();
         permanentFile = File(newPath);
         await permanentFile.writeAsBytes(bytes, flush: true);
       }
-      
-      debugPrint('✅ [MediaCacheManager] Saved file permanently: ${permanentFile.path}');
+
+      debugPrint(
+          '✅ [MediaCacheManager] Saved file permanently: ${permanentFile.path}');
       return permanentFile;
     } catch (e, st) {
-      debugPrint('❌ [MediaCacheManager] Failed to save file permanently: $e\n$st');
+      debugPrint(
+          '❌ [MediaCacheManager] Failed to save file permanently: $e\n$st');
       rethrow;
     }
   }

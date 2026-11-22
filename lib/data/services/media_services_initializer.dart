@@ -16,14 +16,15 @@ import 'package:talkmate_ai/utils/forensic_logger.dart';
 
 /// Master initialization service for all media services
 class MediaServicesInitializer {
-  static final MediaServicesInitializer _instance = MediaServicesInitializer._internal();
-  
+  static final MediaServicesInitializer _instance =
+      MediaServicesInitializer._internal();
+
   factory MediaServicesInitializer() {
     return _instance;
   }
-  
+
   MediaServicesInitializer._internal();
-  
+
   // Service instances
   late SqliteDatabaseService _databaseService;
   late MediaStateStore _stateStore;
@@ -34,59 +35,59 @@ class MediaServicesInitializer {
   late ConnectivityMonitor _connectivityMonitor;
   late OfflineUploadRecovery _offlineRecovery;
   late AudioQueueManager _audioQueueManager;
-  
+
   bool _isInitialized = false;
-  
+
   /// Initialize all media services
   Future<void> initialize() async {
     if (_isInitialized) {
       debugPrint('⚠️ [MediaServicesInitializer] Already initialized');
       return;
     }
-    
+
     try {
       debugPrint('🚀 [MediaServicesInitializer] Starting initialization...');
-      
+
       // Phase 1: SQLite database initialization
       _databaseService = SqliteDatabaseService();
       await _databaseService.database; // Pre-warm connection
       await Future.delayed(Duration(milliseconds: 100));
-      
+
       // Phase 1.5: Unified Media State Store initialization
       // This is the Single Source of Truth, must be ready before other services
       _stateStore = Get.put(MediaStateStore());
       await _stateStore.init();
       await Future.delayed(Duration(milliseconds: 100));
-      
+
       // Phase 2: Cache manager
       _cacheManager = MediaCacheManager();
       await _cacheManager.initialize();
       await Future.delayed(Duration(milliseconds: 100));
-      
+
       // Phase 3: Upload manager
       _backgroundUploadService = BackgroundUploadService();
       await _backgroundUploadService.initialize();
       await Future.delayed(Duration(milliseconds: 100));
-      
+
       // Phase 4: Recovery manager
       _recoveryManager = UploadRecoveryManager();
       await _recoveryManager.initialize();
       await Future.delayed(Duration(milliseconds: 100));
-      
+
       // Phase 5: Instant preview service
       _previewService = InstantPreviewService();
       await Future.delayed(Duration(milliseconds: 100));
-      
+
       // Phase 6: Connectivity monitoring
       _connectivityMonitor = ConnectivityMonitor();
       await _connectivityMonitor.initialize();
       await Future.delayed(Duration(milliseconds: 100));
-      
+
       // Phase 7: Offline recovery
       _offlineRecovery = OfflineUploadRecovery();
       await _offlineRecovery.initialize();
       await Future.delayed(Duration(milliseconds: 100));
-      
+
       // Phase 8: Audio queue manager
       _audioQueueManager = AudioQueueManager();
       await _audioQueueManager.initialize();
@@ -124,22 +125,28 @@ class MediaServicesInitializer {
             ) ??
             0;
 
-        debugPrint('📊 [MediaServicesInitializer] PENDING_UPLOAD_COUNT: $pendingUploadCount');
-        debugPrint('📊 [MediaServicesInitializer] MEDIA_STATE_COUNT: $mediaStateCount');
-        debugPrint('📊 [MediaServicesInitializer] LOCAL_MESSAGE_COUNT: $localMessageCount');
+        debugPrint(
+            '📊 [MediaServicesInitializer] PENDING_UPLOAD_COUNT: $pendingUploadCount');
+        debugPrint(
+            '📊 [MediaServicesInitializer] MEDIA_STATE_COUNT: $mediaStateCount');
+        debugPrint(
+            '📊 [MediaServicesInitializer] LOCAL_MESSAGE_COUNT: $localMessageCount');
 
-        final pendingVideos = await dbMedia.query('pending_uploads', where: "media_type = 'video'");
+        final pendingVideos = await dbMedia.query('pending_uploads',
+            where: "media_type = 'video'");
         debugPrint('🎥 [MediaServicesInitializer] --- PENDING VIDEOS DUMP ---');
         for (final row in pendingVideos) {
-          debugPrint('🎥 [MediaServicesInitializer] Pending video record: $row');
+          debugPrint(
+              '🎥 [MediaServicesInitializer] Pending video record: $row');
         }
         debugPrint('🎥 [MediaServicesInitializer] ------------------------');
       } catch (e) {
-        debugPrint('❌ [MediaServicesInitializer] Startup database audit failed: $e');
+        debugPrint(
+            '❌ [MediaServicesInitializer] Startup database audit failed: $e');
       }
-      
+
       _isInitialized = true;
-      
+
       debugPrint('✅ [MediaServicesInitializer] All services initialized');
       _printInitializationSummary();
     } catch (e, st) {
@@ -148,7 +155,7 @@ class MediaServicesInitializer {
       rethrow;
     }
   }
-  
+
   /// Print initialization summary
   void _printInitializationSummary() {
     debugPrint('''
@@ -166,7 +173,7 @@ class MediaServicesInitializer {
 ╚════════════════════════════════════════════════╝
     ''');
   }
-  
+
   // Service getters
   SqliteDatabaseService get database => _databaseService;
   MediaCacheManager get cacheManager => _cacheManager;
@@ -176,15 +183,15 @@ class MediaServicesInitializer {
   ConnectivityMonitor get connectivityMonitor => _connectivityMonitor;
   OfflineUploadRecovery get offlineRecovery => _offlineRecovery;
   AudioQueueManager get audioQueue => _audioQueueManager;
-  
+
   /// Check if services are initialized
   bool get isInitialized => _isInitialized;
-  
+
   /// Dispose all services
   Future<void> dispose() async {
     try {
       debugPrint('🛑 [MediaServicesInitializer] Disposing all services...');
-      
+
       _audioQueueManager.dispose();
       _offlineRecovery.dispose();
       _connectivityMonitor.dispose();
@@ -207,7 +214,7 @@ class MediaServicesInitializer {
         status: 'shutdown',
         uploadProgress: 0.0,
       );
-      
+
       _isInitialized = false;
       debugPrint('✅ [MediaServicesInitializer] All services disposed');
     } catch (e, st) {
@@ -232,7 +239,7 @@ class LazyImageLoader {
       if (cachedFile != null) {
         return FileImage(cachedFile);
       }
-      
+
       // Cache image for next time
       unawaited(
         cacheManager.cacheImage(
@@ -241,7 +248,7 @@ class LazyImageLoader {
           chatId: chatId,
         ),
       );
-      
+
       // Return network image immediately
       return NetworkImage(url);
     } catch (e) {

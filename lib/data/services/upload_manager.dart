@@ -207,13 +207,18 @@ class UploadManager {
       );
 
       // Check if this task is a video and has a local thumbnail that needs uploading
-      if (task.mediaType == 'video' && localThumbnailPath != null && remoteThumbnailUrl == null) {
+      if (task.mediaType == 'video' &&
+          localThumbnailPath != null &&
+          remoteThumbnailUrl == null) {
         final thumbFile = File(localThumbnailPath);
         if (thumbFile.existsSync()) {
-          debugPrint('📸 [UploadManager] Video thumbnail upload starting: $localThumbnailPath');
-          final thumbRemotePath = 'chats/${task.chatId}/users/${task.userId}/thumbnails/${task.messageId}_thumb.jpg';
+          debugPrint(
+              '📸 [UploadManager] Video thumbnail upload starting: $localThumbnailPath');
+          final thumbRemotePath =
+              'chats/${task.chatId}/users/${task.userId}/thumbnails/${task.messageId}_thumb.jpg';
           try {
-            final (uploadedThumbUrl, _) = await StorageService.instance.uploadFile(
+            final (uploadedThumbUrl, _) =
+                await StorageService.instance.uploadFile(
               file: XFile(localThumbnailPath),
               path: thumbRemotePath,
               logContext: {
@@ -227,19 +232,22 @@ class UploadManager {
               },
             );
             remoteThumbnailUrl = uploadedThumbUrl;
-            
+
             // Save remoteThumbnailUrl in MediaStateStore
             if (mediaState != null) {
               await MediaStateStore.to.updateState(mediaState.copyWith(
                 remoteThumbnailUrl: uploadedThumbUrl,
               ));
             }
-            
+
             // Also update local_messages table metadata to store the thumbnailUrl so it is synced
-            await _updateLocalMessageThumbnail(task.messageId, uploadedThumbUrl);
-            debugPrint('✅ [UploadManager] Video thumbnail uploaded successfully: $uploadedThumbUrl');
+            await _updateLocalMessageThumbnail(
+                task.messageId, uploadedThumbUrl);
+            debugPrint(
+                '✅ [UploadManager] Video thumbnail uploaded successfully: $uploadedThumbUrl');
           } catch (e) {
-            debugPrint('⚠️ [UploadManager] Video thumbnail upload failed (continuing with video upload): $e');
+            debugPrint(
+                '⚠️ [UploadManager] Video thumbnail upload failed (continuing with video upload): $e');
           }
         }
       }
@@ -270,7 +278,8 @@ class UploadManager {
           logContext: {
             'taskId': task.taskId,
             'messageId': task.messageId,
-            'originalFileName': mediaState?.fileName ?? task.localFilePath.split('/').last,
+            'originalFileName':
+                mediaState?.fileName ?? task.localFilePath.split('/').last,
             'fileName': fileName,
             'fileSize': task.fileSizeBytes,
             'localPath': task.localFilePath,
@@ -636,7 +645,8 @@ class UploadManager {
         uploadStatusMap[messageId] = RxString('uploading');
 
         processQueue().ignore();
-        debugPrint('🔄 [UploadManager] Retry initiated for: $messageId (uploadPath: ${task.uploadPath})');
+        debugPrint(
+            '🔄 [UploadManager] Retry initiated for: $messageId (uploadPath: ${task.uploadPath})');
       }
     } catch (e, st) {
       debugPrint('❌ [UploadManager] Failed to retry upload: $e');
@@ -816,7 +826,8 @@ class UploadManager {
     }
   }
 
-  Future<void> _updateLocalMessageThumbnail(String localId, String thumbnailUrl) async {
+  Future<void> _updateLocalMessageThumbnail(
+      String localId, String thumbnailUrl) async {
     try {
       final db = await DatabaseService.instance.database;
       final List<Map<String, dynamic>> results = await db.query(
@@ -846,12 +857,13 @@ class UploadManager {
         where: 'local_id = ?',
         whereArgs: [localId],
       );
-      
+
       if (Get.isRegistered<ChatController>()) {
         Get.find<ChatController>().chatMessages.refresh();
       }
     } catch (e) {
-      debugPrint('⚠️ [UploadManager] Failed to update local message thumbnail: $e');
+      debugPrint(
+          '⚠️ [UploadManager] Failed to update local message thumbnail: $e');
     }
   }
 

@@ -17,8 +17,9 @@ import 'package:talkmate_ai/utils/device_identity.dart';
 import '../data/models/user_model.dart';
 import '../data/repositories/contracts/i_user_repository.dart';
 import '../services/auth/supabase_auth_service.dart';
+import 'chat_controller.dart';
 
-class AuthController extends GetxController {
+class AuthController extends GetxController with WidgetsBindingObserver {
   static const String _isLoggedInKey = 'is_logged_in';
   static const String _userIdKey = 'user_id';
   static const String _userNameKey = 'user_name';
@@ -32,11 +33,17 @@ class AuthController extends GetxController {
   final RxString _userName = ''.obs;
   final RxString _userEmail = ''.obs;
   final RxString _userPhoto = ''.obs;
+  final RxInt _avatarRevision = 0.obs;
   final RxBool _hasSeenOnboarding = false.obs;
+  final RxInt _activeMainTabIndex = 0.obs;
 
   SupabaseAuthService _authService = SupabaseAuthService();
   StreamSubscription<AuthState>? _authSub;
+  StreamSubscription<AppUser?>? _ownProfileSub;
   Timer? _heartbeatTimer;
+
+  bool _isRefreshingProfile = false;
+  Completer<void>? _profileRefreshCompleter;
 
   /// Dependency injection hook for Auth Service
   set authService(SupabaseAuthService service) => _authService = service;
@@ -53,6 +60,17 @@ class AuthController extends GetxController {
   String get userName => _userName.value;
   String get userEmail => _userEmail.value;
   String get userPhoto => _userPhoto.value;
+  RxString get userPhotoRx => _userPhoto;
+  int get avatarRevision => _avatarRevision.value;
+  RxInt get avatarRevisionRx => _avatarRevision;
+  int get activeMainTabIndex => _activeMainTabIndex.value;
+  RxInt get activeMainTabIndexRx => _activeMainTabIndex;
+
+  void setActiveMainTabIndex(int index) {
+    if (_activeMainTabIndex.value != index) {
+      _activeMainTabIndex.value = index;
+    }
+  }
   bool get hasSeenOnboarding => _hasSeenOnboarding.value;
   RxBool get hasSeenOnboardingRx => _hasSeenOnboarding;
 
@@ -64,6 +82,7 @@ class AuthController extends GetxController {
           email: _userEmail.value,
           displayName: _userName.value,
           photoUrl: _userPhoto.value,
+          avatarRevision: _avatarRevision.value,
           createdAt: DateTime.now(), // Fallback
         );
 
@@ -72,17 +91,28 @@ class AuthController extends GetxController {
   bool get canResendEmailVerification => true;
   int get resendSecondsRemaining => 0;
 
+  int _profileMutationSeq = 0;
+
   Future<void> updateProfile({
     String? displayName,
     String? about,
     String? photoUrl,
     UserStatus? status,
   }) async {
+    final seq = ++_profileMutationSeq;
     try {
       _isLoading.value = true;
       final currentSessionUser = _authService.currentUser;
-      if (currentSessionUser == null || currentSessionUser.id != _userId.value) {
+      if (currentSessionUser == null ||
+          currentSessionUser.id != _userId.value) {
         throw StateError('Unauthorized profile update attempt.');
+      }
+
+      // Check if another mutation superseded this before DB call
+      if (seq < _profileMutationSeq) {
+        debugPrint(
+            'Aborting stale updateProfile before repo write: seq=$seq < latest=$_profileMutationSeq');
+        return;
       }
 
       final repo = Get.find<IUserRepository>();
@@ -93,23 +123,55 @@ class AuthController extends GetxController {
         photoUrl: photoUrl,
       );
 
+      // Only update status if explicitly supplied by the caller
       if (status != null) {
         await repo.updateStatus(_userId.value, status);
+      }
+
+      // If a newer update has already started, do not overwrite local state with stale response
+      if (seq < _profileMutationSeq) {
+        debugPrint(
+            'Ignoring stale updateProfile response: seq=$seq < latest=$_profileMutationSeq');
+        return;
+      }
+
+      // Proactively fetch updated user profile record to get authoritative avatar_revision
+      if (photoUrl != null) {
+        final updatedRecord = await repo.getById(_userId.value);
+        if (updatedRecord != null && seq == _profileMutationSeq) {
+          if (updatedRecord.avatarRevision >= _avatarRevision.value) {
+            _avatarRevision.value = updatedRecord.avatarRevision;
+          }
+        }
       }
 
       // Update local state safely
       if (displayName != null) _userName.value = displayName;
       if (photoUrl != null) _userPhoto.value = photoUrl;
+      await _saveAuthState();
+
+      // Proactively notify ChatController if registered
+      if (Get.isRegistered<ChatController>() && photoUrl != null) {
+        await Get.find<ChatController>().updateUserAvatar(
+          _userId.value,
+          photoUrl,
+          sequenceToken:
+              _avatarRevision.value > 0 ? _avatarRevision.value : seq,
+        );
+      }
     } catch (e) {
       Get.snackbar('خطأ', 'تعذر تحديث الملف الشخصي: $e');
     } finally {
-      _isLoading.value = false;
+      if (seq == _profileMutationSeq) {
+        _isLoading.value = false;
+      }
     }
   }
 
   @override
   void onInit() {
     super.onInit();
+    WidgetsBinding.instance.addObserver(this);
     // Removed _loadAuthState() from here because it is explicitly awaited
     // in AppBootstrapper.init() to ensure it finishes before the app builds.
 
@@ -148,11 +210,24 @@ class AuthController extends GetxController {
         _isLoggedIn.value = true;
         _userId.value = user.id;
         _userEmail.value = user.email ?? '';
-        _userName.value = user.userMetadata?['username'] ?? '';
-        _userPhoto.value = user.userMetadata?['avatar_url'] ?? '';
+        final metaName = user.userMetadata?['username'] as String?;
+        if (metaName != null &&
+            metaName.isNotEmpty &&
+            _userName.value.isEmpty) {
+          _userName.value = metaName;
+        }
+        final metaAvatar = user.userMetadata?['avatar_url'] as String?;
+        if (metaAvatar != null &&
+            metaAvatar.isNotEmpty &&
+            _userPhoto.value.isEmpty) {
+          _userPhoto.value = metaAvatar;
+        }
         // Real Supabase verification check: emailConfirmedAt is null if unverified
-        needsEmailVerification.value = user.emailConfirmedAt == null && (user.email != null && user.email!.isNotEmpty);
+        needsEmailVerification.value = user.emailConfirmedAt == null &&
+            (user.email != null && user.email!.isNotEmpty);
+        _subscribeToOwnProfile(user.id);
       } else {
+        _unsubscribeFromOwnProfile();
         needsEmailVerification.value = false;
         _isLoggedIn.value = false;
         _userId.value = '';
@@ -207,9 +282,166 @@ class AuthController extends GetxController {
 
   @override
   void onClose() {
+    WidgetsBinding.instance.removeObserver(this);
     _authSub?.cancel();
+    _unsubscribeFromOwnProfile();
     _stopHeartbeat();
     super.onClose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _userId.value.isNotEmpty) {
+      unawaited(refreshOwnProfile(force: true));
+    }
+    super.didChangeAppLifecycleState(state);
+  }
+
+  /// Proactively refresh current user profile from repository to ensure
+  /// cross-device mutations are synchronized even if realtime CDC is delayed or filtered.
+  /// Overlapping/concurrent requests coalesce into a single shared execution.
+  Future<void> refreshOwnProfile({bool force = false}) async {
+    final uid = userId;
+    if (uid.isEmpty) return;
+
+    if (_isRefreshingProfile) {
+      debugPrint('AuthController: refreshOwnProfile already in progress, joining existing call.');
+      return _profileRefreshCompleter?.future;
+    }
+
+    _isRefreshingProfile = true;
+    _profileRefreshCompleter = Completer<void>();
+
+    try {
+      if (Get.isRegistered<IUserRepository>()) {
+        final repo = Get.find<IUserRepository>();
+        final remoteUser = await repo.getById(uid);
+        if (remoteUser != null && userId == uid) {
+          bool changed = false;
+          if (remoteUser.displayName != null &&
+              remoteUser.displayName!.isNotEmpty &&
+              _userName.value != remoteUser.displayName) {
+            _userName.value = remoteUser.displayName!;
+            changed = true;
+          }
+          if (remoteUser.avatarRevision >= _avatarRevision.value) {
+            final bool revChanged =
+                remoteUser.avatarRevision != _avatarRevision.value;
+            _avatarRevision.value = remoteUser.avatarRevision;
+            if (remoteUser.photoUrl != null &&
+                remoteUser.photoUrl!.isNotEmpty) {
+              if (_userPhoto.value != remoteUser.photoUrl || revChanged) {
+                _userPhoto.value = remoteUser.photoUrl!;
+                _userPhoto.refresh();
+                changed = true;
+                if (Get.isRegistered<ChatController>()) {
+                  unawaited(Get.find<ChatController>().updateUserAvatar(
+                    uid,
+                    remoteUser.photoUrl,
+                    sequenceToken: remoteUser.avatarRevision,
+                  ));
+                }
+              }
+            }
+          }
+          if (changed) {
+            await _saveAuthState();
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('AuthController: refreshOwnProfile error: $e');
+    } finally {
+      _isRefreshingProfile = false;
+      _profileRefreshCompleter?.complete();
+      _profileRefreshCompleter = null;
+    }
+  }
+
+  void _subscribeToOwnProfile(String uid) {
+    if (uid.isEmpty) return;
+    _ownProfileSub?.cancel();
+    try {
+      if (Get.isRegistered<IUserRepository>()) {
+        final repo = Get.find<IUserRepository>();
+        // Proactively fetch initial profile from repository (authoritative source)
+        repo.getById(uid).then((initialUser) {
+          if (initialUser != null && _userId.value == uid) {
+            bool changed = false;
+            if (initialUser.displayName != null &&
+                initialUser.displayName!.isNotEmpty &&
+                _userName.value != initialUser.displayName) {
+              _userName.value = initialUser.displayName!;
+              changed = true;
+            }
+            if (initialUser.avatarRevision >= _avatarRevision.value) {
+              _avatarRevision.value = initialUser.avatarRevision;
+              if (initialUser.photoUrl != null &&
+                  initialUser.photoUrl!.isNotEmpty &&
+                  _userPhoto.value != initialUser.photoUrl) {
+                _userPhoto.value = initialUser.photoUrl!;
+                changed = true;
+                if (Get.isRegistered<ChatController>()) {
+                  Get.find<ChatController>().updateUserAvatar(
+                    uid,
+                    initialUser.photoUrl,
+                    sequenceToken: initialUser.avatarRevision,
+                  );
+                }
+              }
+            }
+            if (changed) {
+              _saveAuthState();
+            }
+          }
+        }).catchError((e) {
+          debugPrint('AuthController: initial getById own profile error: $e');
+        });
+
+        _ownProfileSub = repo.watchById(uid).listen((user) {
+          if (user != null) {
+            bool changed = false;
+            if (user.displayName != null &&
+                user.displayName!.isNotEmpty &&
+                _userName.value != user.displayName) {
+              _userName.value = user.displayName!;
+              changed = true;
+            }
+            if (user.avatarRevision >= _avatarRevision.value) {
+              final bool revChanged =
+                  user.avatarRevision != _avatarRevision.value;
+              _avatarRevision.value = user.avatarRevision;
+              if (user.photoUrl != null && user.photoUrl!.isNotEmpty) {
+                if (_userPhoto.value != user.photoUrl || revChanged) {
+                  _userPhoto.value = user.photoUrl!;
+                  _userPhoto.refresh();
+                  changed = true;
+                  if (Get.isRegistered<ChatController>()) {
+                    Get.find<ChatController>().updateUserAvatar(
+                      uid,
+                      user.photoUrl,
+                      sequenceToken: user.avatarRevision,
+                    );
+                  }
+                }
+              }
+            }
+            if (changed) {
+              _saveAuthState();
+            }
+          }
+        }, onError: (e) {
+          debugPrint('AuthController: watchById own profile error: $e');
+        });
+      }
+    } catch (e) {
+      debugPrint('AuthController: Failed to subscribe to own profile: $e');
+    }
+  }
+
+  void _unsubscribeFromOwnProfile() {
+    _ownProfileSub?.cancel();
+    _ownProfileSub = null;
   }
 
   void _startHeartbeat() {
@@ -221,6 +453,7 @@ class AuthController extends GetxController {
     _heartbeatTimer = Timer.periodic(const Duration(minutes: 5), (_) {
       if (_userId.value.isNotEmpty) {
         AppObservability.instance.logHeartbeat(_userId.value);
+        unawaited(refreshOwnProfile());
 
         // Proactive session check: Supabase tokens usually last 1 hour.
         // If we are within 5 minutes of expiry or already expired, refresh.
@@ -290,9 +523,13 @@ class AuthController extends GetxController {
           'AuthController: Session expired or null. Clearing local state.');
       _isLoggedIn.value = false;
       _userId.value = '';
+      _stopHeartbeat();
+      _unsubscribeFromOwnProfile();
     } else {
       _isLoggedIn.value = true;
       _userId.value = session.user.id;
+      _startHeartbeat();
+      _subscribeToOwnProfile(session.user.id);
     }
   }
 
@@ -393,9 +630,9 @@ class AuthController extends GetxController {
     // BEFORE signOut(), because the RPC needs the authenticated session.
     try {
       final deviceId = await DeviceIdentity.getId();
-      await Supabase.instance.client
-          .rpc('unregister_device_token', params: {'p_device_id': deviceId})
-          .timeout(const Duration(seconds: 5));
+      await Supabase.instance.client.rpc('unregister_device_token', params: {
+        'p_device_id': deviceId
+      }).timeout(const Duration(seconds: 5));
     } catch (e) {
       debugPrint('logout: unregister_device_token failed: $e');
     }

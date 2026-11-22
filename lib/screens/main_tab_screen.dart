@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:talkmate_ai/config/theme_config.dart';
+import 'package:talkmate_ai/controllers/auth_controller.dart';
 import 'package:talkmate_ai/localization/app_localizations.dart';
 import 'package:talkmate_ai/services/observability/analytics_service.dart';
 
@@ -51,6 +54,15 @@ class _MainTabScreenState extends State<MainTabScreen> {
     AnalyticsService.instance
         .logInteraction('tab_switch_$screenName', type: 'navigation');
     _currentIndex.value = index;
+
+    if (Get.isRegistered<AuthController>()) {
+      final auth = Get.find<AuthController>();
+      auth.setActiveMainTabIndex(index);
+      if (index == 4) {
+        // Tab 4 is ProfileScreen: trigger proactive refresh on activation
+        unawaited(auth.refreshOwnProfile());
+      }
+    }
   }
 
   @override
@@ -72,9 +84,12 @@ class _MainTabScreenState extends State<MainTabScreen> {
                     onDestinationSelected: _onItemTapped,
                     labelType: NavigationRailLabelType.all,
                     backgroundColor: theme.scaffoldBackgroundColor,
-                    indicatorColor: ThemeConfig.primaryColor.withValues(alpha: 0.15),
-                    selectedIconTheme: const IconThemeData(color: ThemeConfig.primaryColor),
-                    unselectedIconTheme: const IconThemeData(color: Colors.grey),
+                    indicatorColor:
+                        ThemeConfig.primaryColor.withValues(alpha: 0.15),
+                    selectedIconTheme:
+                        const IconThemeData(color: ThemeConfig.primaryColor),
+                    unselectedIconTheme:
+                        const IconThemeData(color: Colors.grey),
                     selectedLabelTextStyle: const TextStyle(
                       color: ThemeConfig.primaryColor,
                       fontSize: 12,
@@ -138,7 +153,8 @@ class _MainTabScreenState extends State<MainTabScreen> {
                 boxShadow: [
                   BoxShadow(
                     color: Colors.black.withValues(
-                        alpha: theme.brightness == Brightness.dark ? 0.3 : 0.05),
+                        alpha:
+                            theme.brightness == Brightness.dark ? 0.3 : 0.05),
                     blurRadius: 10,
                     offset: const Offset(0, -2),
                   ),

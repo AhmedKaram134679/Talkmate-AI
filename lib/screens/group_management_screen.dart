@@ -1,16 +1,20 @@
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:talkmate_ai/controllers/auth_controller.dart';
+import 'package:talkmate_ai/controllers/chat_controller.dart';
 import 'package:talkmate_ai/data/models/chat_model.dart' as data_chat;
 import 'package:talkmate_ai/data/models/user_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_chat_repository.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_friendship_repository.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_user_repository.dart';
 import 'package:talkmate_ai/data/services/storage_service.dart';
+import 'package:talkmate_ai/utils/error_messages.dart';
+import 'package:talkmate_ai/widgets/common/app_avatar.dart';
 
 class GroupManagementScreen extends StatefulWidget {
   final String chatId;
@@ -61,7 +65,7 @@ class _GroupManagementScreenState extends State<GroupManagementScreen> {
           if (_nameCtrl.text.isEmpty) {
             _nameCtrl.text = chat.groupName ?? '';
           }
-          if (_photoCtrl.text.isEmpty) {
+          if (_pickedImage == null) {
             _photoCtrl.text = chat.groupPhotoUrl ?? '';
           }
 
@@ -151,15 +155,25 @@ class _GroupManagementScreenState extends State<GroupManagementScreen> {
 
   Widget _buildAvatarPicker(
       ThemeData theme, data_chat.Chat chat, bool isAdmin) {
-    ImageProvider? imageProvider;
+    Widget avatarWidget;
     if (_pickedImage != null) {
-      if (kIsWeb) {
-        imageProvider = NetworkImage(_pickedImage!.path);
-      } else {
-        imageProvider = FileImage(File(_pickedImage!.path));
-      }
-    } else if (chat.groupPhotoUrl != null && chat.groupPhotoUrl!.isNotEmpty) {
-      imageProvider = NetworkImage(chat.groupPhotoUrl!);
+      avatarWidget = CircleAvatar(
+        radius: 55,
+        backgroundColor: theme.colorScheme.surfaceContainerHighest,
+        backgroundImage: kIsWeb
+            ? NetworkImage(_pickedImage!.path)
+            : FileImage(File(_pickedImage!.path)) as ImageProvider,
+      );
+    } else {
+      avatarWidget = AppAvatar(
+        imageUrl: chat.groupPhotoUrl,
+        initials: (chat.groupName ?? 'G')[0].toUpperCase(),
+        radius: 55,
+        imageVersion: chat.groupPhotoRevision > 0
+            ? chat.groupPhotoRevision.toString()
+            : null,
+        defaultIcon: Icons.group,
+      );
     }
 
     return Center(
@@ -182,15 +196,7 @@ class _GroupManagementScreenState extends State<GroupManagementScreen> {
                   ),
                 ],
               ),
-              child: CircleAvatar(
-                radius: 55,
-                backgroundColor: theme.colorScheme.surfaceContainerHighest,
-                backgroundImage: imageProvider,
-                child: imageProvider == null
-                    ? Icon(Icons.group,
-                        size: 60, color: theme.colorScheme.primary)
-                    : null,
-              ),
+              child: avatarWidget,
             ),
             if (isAdmin)
               Container(
@@ -211,49 +217,114 @@ class _GroupManagementScreenState extends State<GroupManagementScreen> {
   }
 
   Future<void> _pickImage() async {
-    final picker = ImagePicker();
-    final image = await picker.pickImage(
-      source: ImageSource.gallery,
-      maxWidth: 1024,
-      maxHeight: 1024,
-    );
+    XFile? image;
+    if (!kIsWeb && (GetPlatform.isWindows || GetPlatform.isLinux)) {
+      try {
+        final res = await FilePicker.platform.pickFiles(
+          type: FileType.image,
+          allowMultiple: false,
+        );
+        final filePath = res?.files.single.path;
+        if (filePath != null && filePath.isNotEmpty) {
+          image = XFile(filePath);
+        }
+      } catch (e) {
+        debugPrint('GroupManagementScreen: FilePicker desktop fallback: $e');
+      }
+    }
 
-    if (image != null) {
+    if (image == null) {
+      final picker = ImagePicker();
+      image = await picker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1024,
+        maxHeight: 1024,
+      );
+    }
+
+    if (image != null && mounted) {
       setState(() {
         _pickedImage = image;
       });
     }
   }
 
+  int _groupUpdateMutationSeq = 0;
+
   Future<void> _updateInfo() async {
+    final seq = ++_groupUpdateMutationSeq;
     setState(() => _updating = true);
     try {
-      String? photoUrl = _photoCtrl.text.trim();
+      String? photoUrl;
 
       if (_pickedImage != null) {
-        final path =
-            'groups/${widget.chatId}/avatar_${DateTime.now().millisecondsSinceEpoch}.jpg';
-        final (url, _) = await _storage.uploadFile(
+        final path = StorageService.generateGroupAvatarPath(widget.chatId);
+        await _storage.uploadFile(
           file: _pickedImage!,
           path: path,
         );
-        photoUrl = url;
+        // Store permanent storage path
+        photoUrl = path;
+      }
+
+      // Check if a newer update was initiated while file was uploading to avoid overwriting database with stale photo
+      if (seq < _groupUpdateMutationSeq) {
+        debugPrint(
+            'Aborting stale group update before db write: seq=$seq < latest=$_groupUpdateMutationSeq');
+        return;
       }
 
       await _chatRepo.updateGroupMeta(
         chatId: widget.chatId,
-        name: _nameCtrl.text.trim(),
+        name: _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : null,
         photoUrl: photoUrl,
       );
 
-      _photoCtrl.text = photoUrl;
+      // If a newer update was initiated, ignore stale completion
+      if (seq < _groupUpdateMutationSeq) {
+        debugPrint(
+            'Ignoring stale _updateInfo response in GroupManagementScreen: seq=$seq < latest=$_groupUpdateMutationSeq');
+        return;
+      }
+
+      // Fetch authoritative updated group chat to extract groupPhotoRevision
+      int authoritativeRevision = seq;
+      if (photoUrl != null) {
+        final updatedChat = await _chatRepo.getById(widget.chatId);
+        if (updatedChat != null && updatedChat.groupPhotoRevision > 0) {
+          authoritativeRevision = updatedChat.groupPhotoRevision;
+        }
+      }
+
+      // Immediately notify ChatController to update local active state and UI caches
+      try {
+        if (Get.isRegistered<ChatController>()) {
+          await Get.find<ChatController>().updateGroupMetadataLocally(
+            widget.chatId,
+            name:
+                _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : null,
+            photoUrl: photoUrl,
+            sequenceToken: authoritativeRevision,
+          );
+        }
+      } catch (e) {
+        debugPrint('Failed to update ChatController local state: $e');
+      }
+
+      if (!mounted) return;
+      if (photoUrl != null) {
+        _photoCtrl.text = photoUrl;
+      }
       _pickedImage = null;
 
       Get.snackbar('نجاح', 'تم تحديث معلومات المجموعة');
     } catch (e) {
-      Get.snackbar('خطأ', e.toString());
+      if (!mounted) return;
+      Get.snackbar('خطأ', ErrorMessages.getUserFriendlyMessage(e));
     } finally {
-      setState(() => _updating = false);
+      if (mounted && seq == _groupUpdateMutationSeq) {
+        setState(() => _updating = false);
+      }
     }
   }
 
@@ -299,12 +370,12 @@ class _GroupManagementScreenState extends State<GroupManagementScreen> {
         final user = snap.data;
         return ListTile(
           contentPadding: EdgeInsets.zero,
-          leading: CircleAvatar(
-            backgroundImage:
-                (user?.photoUrl != null && user!.photoUrl!.isNotEmpty)
-                    ? NetworkImage(user.photoUrl!)
-                    : null,
-            child: user?.photoUrl == null ? const Icon(Icons.person) : null,
+          leading: AppAvatar(
+            imageUrl: user?.photoUrl,
+            initials: user?.displayName != null && user!.displayName!.isNotEmpty
+                ? user.displayName![0]
+                : null,
+            radius: 20,
           ),
           title: Row(
             children: [
@@ -427,11 +498,13 @@ class _GroupManagementScreenState extends State<GroupManagementScreen> {
                     final isSelected = selectedIds.contains(friend.id);
                     return CheckboxListTile(
                       title: Text(friend.displayName ?? 'مستخدم'),
-                      secondary: CircleAvatar(
-                        backgroundImage: (friend.photoUrl != null &&
-                                friend.photoUrl!.isNotEmpty)
-                            ? NetworkImage(friend.photoUrl!)
+                      secondary: AppAvatar(
+                        imageUrl: friend.photoUrl,
+                        initials: friend.displayName != null &&
+                                friend.displayName!.isNotEmpty
+                            ? friend.displayName![0]
                             : null,
+                        radius: 20,
                       ),
                       value: isSelected,
                       onChanged: (v) {

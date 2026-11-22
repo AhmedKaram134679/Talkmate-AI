@@ -12,7 +12,9 @@ class MockLocalMessageRepository implements ILocalMessageRepository {
     final list = _store.putIfAbsent(message.chatId, () => []);
     final idx = list.indexWhere((m) =>
         m.id == message.id ||
-        (m.localId != null && message.localId != null && m.localId == message.localId));
+        (m.localId != null &&
+            message.localId != null &&
+            m.localId == message.localId));
     if (idx != -1) {
       list[idx] = message;
     } else {
@@ -34,8 +36,9 @@ class MockLocalMessageRepository implements ILocalMessageRepository {
   Future<List<Message>> getPendingMessages() async {
     final all = <Message>[];
     for (var list in _store.values) {
-      all.addAll(list.where(
-          (m) => m.status == MessageStatus.pending || m.status == MessageStatus.failed));
+      all.addAll(list.where((m) =>
+          m.status == MessageStatus.pending ||
+          m.status == MessageStatus.failed));
     }
     return all;
   }
@@ -44,7 +47,8 @@ class MockLocalMessageRepository implements ILocalMessageRepository {
   Future<void> updateMessageStatus(String localId, MessageStatus status,
       {String? serverId}) async {
     for (var list in _store.values) {
-      final idx = list.indexWhere((m) => m.localId == localId || m.id == localId);
+      final idx =
+          list.indexWhere((m) => m.localId == localId || m.id == localId);
       if (idx != -1) {
         final existing = list[idx];
         list[idx] = existing.copyWith(
@@ -116,7 +120,8 @@ void main() {
       expect(messages.first.status, MessageStatus.pending);
     });
 
-    test('Message reconciliation from local optimistic ID to server ID', () async {
+    test('Message reconciliation from local optimistic ID to server ID',
+        () async {
       const chatId = 'chat_pers_2';
       final optimisticMsg = Message(
         id: 'temp_opt_1',
@@ -134,7 +139,8 @@ void main() {
 
       // Reconcile server ID on response
       const serverId = 'srv_msg_guid_999';
-      await repo.updateMessageStatus('temp_opt_1', MessageStatus.sent, serverId: serverId);
+      await repo.updateMessageStatus('temp_opt_1', MessageStatus.sent,
+          serverId: serverId);
 
       final messages = await repo.getChatMessages(chatId);
       expect(messages.first.id, serverId);
@@ -142,7 +148,8 @@ void main() {
       expect((await repo.getPendingMessages()).isEmpty, true);
     });
 
-    test('Clear chat messages removes only targeted conversation records', () async {
+    test('Clear chat messages removes only targeted conversation records',
+        () async {
       await repo.saveMessage(Message(
         id: 'm1',
         chatId: 'c1',

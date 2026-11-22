@@ -21,6 +21,7 @@ class AppUser {
   final bool privacyShowLastSeen;
   final bool privacyShowProfilePhoto;
   final bool privacyShowStatus;
+  final int avatarRevision;
 
   AppUser({
     required this.id,
@@ -35,6 +36,7 @@ class AppUser {
     this.privacyShowLastSeen = true,
     this.privacyShowProfilePhoto = true,
     this.privacyShowStatus = true,
+    this.avatarRevision = 0,
   });
 
   factory AppUser.fromJson(Map<String, dynamic> json) {
@@ -64,6 +66,11 @@ class AppUser {
       privacyShowLastSeen: json['privacy_show_last_seen'] ?? true,
       privacyShowProfilePhoto: json['privacy_show_profile_photo'] ?? true,
       privacyShowStatus: json['privacy_show_status'] ?? true,
+      avatarRevision: (json['avatar_revision'] is num)
+          ? (json['avatar_revision'] as num).toInt()
+          : (json['avatarRevision'] is num)
+              ? (json['avatarRevision'] as num).toInt()
+              : 0,
     );
   }
 
@@ -81,6 +88,7 @@ class AppUser {
       'privacy_show_last_seen': privacyShowLastSeen,
       'privacy_show_profile_photo': privacyShowProfilePhoto,
       'privacy_show_status': privacyShowStatus,
+      'avatar_revision': avatarRevision,
     };
   }
 
@@ -94,6 +102,7 @@ class AppUser {
     bool? privacyShowLastSeen,
     bool? privacyShowProfilePhoto,
     bool? privacyShowStatus,
+    int? avatarRevision,
   }) {
     return AppUser(
       id: id,
@@ -109,6 +118,7 @@ class AppUser {
       privacyShowProfilePhoto:
           privacyShowProfilePhoto ?? this.privacyShowProfilePhoto,
       privacyShowStatus: privacyShowStatus ?? this.privacyShowStatus,
+      avatarRevision: avatarRevision ?? this.avatarRevision,
     );
   }
 

@@ -236,14 +236,17 @@ class CallFeatureClient extends GetxService
     if (event is SystemEvent && event.type == 'emergency_start') {
       final action = event.metadata['action']?.toString();
       final reason = event.metadata['value']?.toString() ?? '';
-      
+
       // [Stage B2]: Protect ongoing calls from non-multimedia emergency stops (e.g. sync failure).
       // Only trigger hardKill if the emergency explicitly requires terminating media or security breach.
-      if (action == 'terminate_media' || reason.toLowerCase().contains('security_breach')) {
-        debugPrint('🚨 [CallFeatureClient] Critical security/media emergency: triggering hardKill.');
+      if (action == 'terminate_media' ||
+          reason.toLowerCase().contains('security_breach')) {
+        debugPrint(
+            '🚨 [CallFeatureClient] Critical security/media emergency: triggering hardKill.');
         hardKill();
       } else {
-        debugPrint('🛡️ [CallFeatureClient] Non-fatal emergency signal received ($reason). Preserving active call lifecycle.');
+        debugPrint(
+            '🛡️ [CallFeatureClient] Non-fatal emergency signal received ($reason). Preserving active call lifecycle.');
       }
     }
   }

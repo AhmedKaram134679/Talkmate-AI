@@ -10,16 +10,17 @@ import 'package:talkmate_ai/models/message_model.dart';
 /// Service for handling instant media preview and upload
 /// Ensures media appears immediately, uploads in background
 class InstantPreviewService {
-  static final InstantPreviewService _instance = InstantPreviewService._internal();
-  
+  static final InstantPreviewService _instance =
+      InstantPreviewService._internal();
+
   factory InstantPreviewService() {
     return _instance;
   }
-  
+
   InstantPreviewService._internal();
-  
+
   final BackgroundUploadService _uploadService = BackgroundUploadService();
-  
+
   /// Create message for immediate display with background upload
   /// Message status flow: local -> uploading -> uploaded -> sending -> sent -> delivered -> read
   Future<MessageModel> createInstantPreviewMessage({
@@ -33,7 +34,7 @@ class InstantPreviewService {
   }) async {
     try {
       final fileName = localFilePath.split('/').last;
-      
+
       // Step 1: Create message with LOCAL status for immediate display
       final message = MessageModel(
         chatId: chatId,
@@ -47,9 +48,10 @@ class InstantPreviewService {
           'originalFileName': fileName,
         },
       );
-      
-      debugPrint('📱 [InstantPreviewService] Created instant preview: ${message.id}');
-      
+
+      debugPrint(
+          '📱 [InstantPreviewService] Created instant preview: ${message.id}');
+
       // Initialize Media State Store with LOCAL status
       await MediaStateStore.to.updateState(MediaState(
         messageId: message.id,
@@ -61,7 +63,7 @@ class InstantPreviewService {
       if (!File(localFilePath).existsSync()) {
         throw Exception('File not found: $localFilePath');
       }
-      
+
       // Step 3: Queue upload in background (independent of UI)
       // This happens asynchronously without blocking message display
       _queueBackgroundUpload(
@@ -70,7 +72,7 @@ class InstantPreviewService {
         uploadPath: uploadPath,
         fileName: fileName,
       ).ignore();
-      
+
       return message;
     } catch (e, st) {
       debugPrint('❌ [InstantPreviewService] Failed to create preview: $e');
@@ -78,7 +80,7 @@ class InstantPreviewService {
       rethrow;
     }
   }
-  
+
   /// Queue background upload without blocking UI
   Future<void> _queueBackgroundUpload({
     required MessageModel message,
@@ -89,62 +91,64 @@ class InstantPreviewService {
     try {
       // Small delay to ensure message is rendered first
       await Future.delayed(const Duration(milliseconds: 100));
-      
+
       // Add to background upload service
       // This returns immediately; upload happens in background
-      _uploadService.addUpload(
-        messageId: message.id,
-        chatId: message.chatId,
-        userId: message.senderId,
-        localFilePath: localFilePath,
-        uploadPath: uploadPath,
-        mediaType: message.type.name,
-        fileName: fileName,
-      ).ignore();
-      
+      _uploadService
+          .addUpload(
+            messageId: message.id,
+            chatId: message.chatId,
+            userId: message.senderId,
+            localFilePath: localFilePath,
+            uploadPath: uploadPath,
+            mediaType: message.type.name,
+            fileName: fileName,
+          )
+          .ignore();
+
       debugPrint('📤 [InstantPreviewService] Upload queued for: ${message.id}');
     } catch (e, st) {
       debugPrint('⚠️ [InstantPreviewService] Upload queueing error: $e');
       debugPrint('⚠️ [InstantPreviewService] Stacktrace: $st');
     }
   }
-  
+
   /// Convert local message to uploading state
   MessageModel toUploadingState(MessageModel message) {
     return message.copyWith(
       status: MessageStatus.uploading,
     );
   }
-  
+
   /// Convert local message to uploaded state
   MessageModel toUploadedState(MessageModel message) {
     return message.copyWith(
       status: MessageStatus.uploaded,
     );
   }
-  
+
   /// Convert local message to sending state
   MessageModel toSendingState(MessageModel message) {
     return message.copyWith(
       status: MessageStatus.pending,
     );
   }
-  
+
   /// Get observable upload progress for message
   RxDouble getUploadProgress(String messageId) {
     return _uploadService.getUploadProgressObservable(messageId);
   }
-  
+
   /// Get observable upload status for message
   RxString getUploadStatus(String messageId) {
     return _uploadService.getUploadStatusObservable(messageId);
   }
-  
+
   /// Retry failed upload
   Future<void> retryFailedUpload(String messageId) async {
     await _uploadService.retryUpload(messageId);
   }
-  
+
   /// Cancel upload
   void cancelUpload(String messageId) {
     _uploadService.cancelUpload(messageId);

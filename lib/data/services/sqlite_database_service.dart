@@ -88,7 +88,8 @@ class SqliteDatabaseService {
       debugPrint(
           '🚀 [SqliteDatabaseService] Migrating to version 5: Adding thumbnail_path to media_states');
       try {
-        await db.execute('ALTER TABLE media_states ADD COLUMN thumbnail_path TEXT');
+        await db
+            .execute('ALTER TABLE media_states ADD COLUMN thumbnail_path TEXT');
       } catch (e) {
         debugPrint('Migration media_states thumbnail_path warning: $e');
       }
@@ -97,7 +98,8 @@ class SqliteDatabaseService {
       debugPrint(
           '🚀 [SqliteDatabaseService] Migrating to version 6: Adding remote_thumbnail_url to media_states');
       try {
-        await db.execute('ALTER TABLE media_states ADD COLUMN remote_thumbnail_url TEXT');
+        await db.execute(
+            'ALTER TABLE media_states ADD COLUMN remote_thumbnail_url TEXT');
       } catch (e) {
         debugPrint('Migration media_states remote_thumbnail_url warning: $e');
       }

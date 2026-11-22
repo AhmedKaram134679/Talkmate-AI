@@ -156,15 +156,28 @@ class DeepLinkLogger {
 
   static String _safeFailureReason(String reason) {
     final lower = reason.toLowerCase();
-    if (lower.contains('not found') || lower.contains('404')) return 'ROUTE_NOT_FOUND';
-    if (lower.contains('auth') || lower.contains('unauthorized') || lower.contains('login')) return 'AUTH_REQUIRED';
-    if (lower.contains('cancel')) return 'USER_CANCELLED';
-    if (lower.contains('param') || lower.contains('argument') || lower.contains('invalid')) return 'INVALID_PARAMS';
+    if (lower.contains('not found') || lower.contains('404')) {
+      return 'ROUTE_NOT_FOUND';
+    }
+    if (lower.contains('auth') ||
+        lower.contains('unauthorized') ||
+        lower.contains('login')) {
+      return 'AUTH_REQUIRED';
+    }
+    if (lower.contains('cancel')) {
+      return 'USER_CANCELLED';
+    }
+    if (lower.contains('param') ||
+        lower.contains('argument') ||
+        lower.contains('invalid')) {
+      return 'INVALID_PARAMS';
+    }
     return 'NAVIGATION_ERROR';
   }
 
   /// Log an exception with sanitized context and runtimeType (never raw message/PII/stackTrace)
-  static void logException(String context, Object exception, {StackTrace? stackTrace}) {
+  static void logException(String context, Object exception,
+      {StackTrace? stackTrace}) {
     if (!_initialized) return;
 
     try {

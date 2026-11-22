@@ -17,6 +17,15 @@ abstract class IMessageRepository {
 
   Stream<List<Message>> watchChatMessages(String chatId, {int limit = 100});
 
+  /// Fetch messages for a chat incrementally after [afterCreatedAt] or [afterMessageId].
+  /// Orders chronologically ascending (or descending if specified) in batches up to [limit].
+  Future<List<Message>> fetchMessagesAfter({
+    required String chatId,
+    DateTime? afterCreatedAt,
+    String? afterMessageId,
+    int limit = 100,
+  });
+
   Future<void> updateStatus(
     String chatId,
     String messageId,

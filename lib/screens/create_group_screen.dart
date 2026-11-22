@@ -13,6 +13,7 @@ import 'package:talkmate_ai/data/repositories/contracts/i_user_repository.dart';
 import 'package:talkmate_ai/data/services/storage_service.dart';
 import 'package:talkmate_ai/models/chat_model.dart' as ui_models;
 import 'package:talkmate_ai/screens/chat_screen.dart';
+import 'package:talkmate_ai/widgets/common/app_avatar.dart';
 
 class CreateGroupScreen extends StatefulWidget {
   const CreateGroupScreen({super.key});
@@ -93,18 +94,19 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
       );
 
       // 2. Upload avatar to the canonical group-specific path: groups/{chatId}/avatar_{timestamp}.jpg
+      String? groupPhotoRef;
       if (_pickedImage != null) {
-        final avatarPath =
-            'groups/${chat.id}/avatar_${DateTime.now().millisecondsSinceEpoch}.jpg';
+        final avatarPath = StorageService.generateGroupAvatarPath(chat.id);
         try {
           await _storage.uploadFile(
             file: _pickedImage!,
             path: avatarPath,
           );
-          // 3. Store canonical storage path in database
+          // 3. Store permanent durable storage object path in database (NOT expiring signed URL)
+          groupPhotoRef = avatarPath;
           await _chatRepo.updateGroupMeta(
             chatId: chat.id,
-            photoUrl: avatarPath,
+            photoUrl: groupPhotoRef,
           );
         } catch (uploadError) {
           debugPrint('⚠️ Group avatar upload error (non-fatal): $uploadError');
@@ -115,6 +117,7 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
         id: chat.id,
         name: chat.groupName ?? 'مجموعة',
         type: ui_models.ChatType.group,
+        avatar: groupPhotoRef,
         participantIds: chat.participantIds,
       );
 
@@ -189,14 +192,13 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
                             final isSelected =
                                 _selectedUserIds.contains(friend.id);
                             return ListTile(
-                              leading: CircleAvatar(
-                                backgroundImage: (friend.photoUrl != null &&
-                                        friend.photoUrl!.isNotEmpty)
-                                    ? NetworkImage(friend.photoUrl!)
+                              leading: AppAvatar(
+                                imageUrl: friend.photoUrl,
+                                initials: friend.displayName != null &&
+                                        friend.displayName!.isNotEmpty
+                                    ? friend.displayName![0]
                                     : null,
-                                child: friend.photoUrl == null
-                                    ? const Icon(Icons.person)
-                                    : null,
+                                radius: 20,
                               ),
                               title: Text(friend.displayName ?? 'مستخدم'),
                               subtitle: Text(friend.about ?? ''),

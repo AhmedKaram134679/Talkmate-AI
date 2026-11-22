@@ -15,6 +15,7 @@ class Chat {
   final bool? isArchived;
   final String? groupDescription;
   final String? creatorId;
+  final int groupPhotoRevision;
 
   const Chat({
     required this.id,
@@ -33,6 +34,7 @@ class Chat {
     this.isArchived,
     this.groupDescription,
     this.creatorId,
+    this.groupPhotoRevision = 0,
   });
 
   factory Chat.fromJson(Map<String, dynamic> json, String docId) {
@@ -68,6 +70,11 @@ class Chat {
       isArchived: json['is_archived'] ?? json['isArchived'],
       groupDescription: json['group_description'] ?? json['groupDescription'],
       creatorId: json['creator_id'] ?? json['creatorId'],
+      groupPhotoRevision: (json['group_photo_revision'] is num)
+          ? (json['group_photo_revision'] as num).toInt()
+          : (json['groupPhotoRevision'] is num)
+              ? (json['groupPhotoRevision'] as num).toInt()
+              : 0,
     );
   }
 
@@ -88,6 +95,7 @@ class Chat {
       'is_archived': isArchived,
       'group_description': groupDescription,
       'creator_id': creatorId,
+      'group_photo_revision': groupPhotoRevision,
     }..removeWhere((k, v) => v == null);
   }
 }

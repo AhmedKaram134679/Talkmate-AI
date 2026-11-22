@@ -450,7 +450,8 @@ class AppSearchController extends GetxController {
         final message = result.data as MessageModel;
         Get.back(); // Close search screen
         // Find existing chat in controller
-        final chat = ChatController.to.chats.firstWhereOrNull((c) => c.id == message.chatId);
+        final chat = ChatController.to.chats
+            .firstWhereOrNull((c) => c.id == message.chatId);
         if (chat != null) {
           await Get.to(
             () => ChatScreen(chat: chat),

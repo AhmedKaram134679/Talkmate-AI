@@ -34,7 +34,8 @@ class FeatureNegotiationEngine extends GetxService {
     final request = NegotiationRequest(featureId: featureId, action: action);
 
     // 1. Get Context (FIS & System Load & Intent)
-    final int systemLoad = _brain.state.value == AppSystemState.calling ? 85 : 10;
+    final int systemLoad =
+        _brain.state.value == AppSystemState.calling ? 85 : 10;
 
     // Stage F4: Infer Intent
     final intent =

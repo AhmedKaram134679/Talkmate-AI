@@ -32,13 +32,13 @@ class VoiceMessageBubble extends StatelessWidget {
     return Obx(() {
       final isCurrent = playbackController.currentMessage?.id == message.id;
       final isPlaying = isCurrent && playbackController.isPlaying.value;
-      
+
       final currentPosMs = isCurrent ? playbackController.positionMs.value : 0;
       final totalDurMs = isCurrent ? playbackController.durationMs.value : 0;
-      
+
       final position = Duration(milliseconds: currentPosMs);
       final duration = Duration(milliseconds: totalDurMs);
-      
+
       final progress = totalDurMs > 0 ? (currentPosMs / totalDurMs) : 0.0;
 
       return Container(
@@ -80,7 +80,8 @@ class VoiceMessageBubble extends StatelessWidget {
                       await playbackController.stopPlayback();
                       // Find all messages in chat
                       final chatController = Get.find<ChatController>();
-                      final chatMessages = chatController.getMessages(message.chatId);
+                      final chatMessages =
+                          chatController.getMessages(message.chatId);
                       // Build queue starting from this message and play
                       await playbackController.buildQueueFrom(
                         messages: chatMessages,
@@ -117,7 +118,8 @@ class VoiceMessageBubble extends StatelessWidget {
                           : 1.0,
                       onChanged: (value) async {
                         if (isCurrent) {
-                          await playbackController.seekTo(Duration(milliseconds: value.toInt()));
+                          await playbackController
+                              .seekTo(Duration(milliseconds: value.toInt()));
                         }
                       },
                     ),
@@ -153,11 +155,14 @@ class VoiceMessageBubble extends StatelessWidget {
                   double nextSpeed = 1.0;
                   if (currentSpeed == 1.0) {
                     nextSpeed = 1.5;
-                  } else if (currentSpeed == 1.5) {nextSpeed = 2.0;}
+                  } else if (currentSpeed == 1.5) {
+                    nextSpeed = 2.0;
+                  }
                   playbackController.setSpeed(nextSpeed);
                 },
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                   decoration: BoxDecoration(
                     color: onColor.withValues(alpha: 0.15),
                     borderRadius: BorderRadius.circular(10),

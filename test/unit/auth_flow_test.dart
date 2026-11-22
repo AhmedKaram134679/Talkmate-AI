@@ -22,7 +22,8 @@ class MockUserRepository implements IUserRepository {
   }
 
   @override
-  Future<void> updateStatus(String userId, UserStatus status, {DateTime? lastSeen}) async {
+  Future<void> updateStatus(String userId, UserStatus status,
+      {DateTime? lastSeen}) async {
     final existing = _users[userId];
     if (existing != null) {
       _users[userId] = existing.copyWith(status: status, lastSeen: lastSeen);
@@ -34,7 +35,8 @@ class MockUserRepository implements IUserRepository {
       {int limit = 20, List<String>? userIds}) async {
     return _users.values
         .where((u) =>
-            (u.displayName?.toLowerCase().contains(query.toLowerCase()) ?? false) ||
+            (u.displayName?.toLowerCase().contains(query.toLowerCase()) ??
+                false) ||
             u.email.toLowerCase().contains(query.toLowerCase()))
         .take(limit)
         .toList();
@@ -92,7 +94,8 @@ class MockUserRepository implements IUserRepository {
   Future<void> revokeDevice(String userId, String deviceId) async {}
 
   @override
-  Future<void> revokeAllOtherDevices(String userId, String currentDeviceId) async {}
+  Future<void> revokeAllOtherDevices(
+      String userId, String currentDeviceId) async {}
 }
 
 class MockAuthService extends SupabaseAuthService {
@@ -100,7 +103,8 @@ class MockAuthService extends SupabaseAuthService {
   Future<void> signOut() async {}
 
   @override
-  Future<AuthResponse> signIn({required String email, required String password}) async {
+  Future<AuthResponse> signIn(
+      {required String email, required String password}) async {
     return AuthResponse();
   }
 }
@@ -136,7 +140,8 @@ void main() {
       const testEmail = 'jane.dev@talkmate.ai';
       const testPhoto = 'https://talkmate.ai/avatars/jane.png';
 
-      authController.setMockUser(testId, testName, testEmail, photoUrl: testPhoto);
+      authController.setMockUser(testId, testName, testEmail,
+          photoUrl: testPhoto);
 
       expect(authController.isLoggedIn, true);
       expect(authController.userId, testId);
@@ -145,7 +150,8 @@ void main() {
       expect(authController.userPhoto, testPhoto);
     });
 
-    test('MockUserRepository handles user profile persistence & lookup', () async {
+    test('MockUserRepository handles user profile persistence & lookup',
+        () async {
       final user = AppUser(
         id: 'usr_repo_1',
         email: 'repo_user@talkmate.ai',
@@ -192,7 +198,9 @@ void main() {
       expect(emailResults.length, 2);
     });
 
-    test('deleteAccount transport failure (SocketException) rethrows error, resets isLoading, and directly preserves SharedPreferences', () async {
+    test(
+        'deleteAccount transport failure (SocketException) rethrows error, resets isLoading, and directly preserves SharedPreferences',
+        () async {
       SharedPreferences.setMockInitialValues({
         'is_logged_in': true,
         'user_id': 'user_socket_fail',
@@ -200,13 +208,15 @@ void main() {
         'user_name': 'Socket Test',
         'auth_token': 'persisted_bearer_jwt_123',
       });
-      authController.setMockUser('user_socket_fail', 'Socket Test', 'socket@talkmate.ai');
+      authController.setMockUser(
+          'user_socket_fail', 'Socket Test', 'socket@talkmate.ai');
       authController.authService = MockAuthService();
       expect(authController.isLoggedIn, true);
 
       // Injected functionsInvoker throws genuine SocketException
       authController.functionsInvoker = (fn) async {
-        throw const SocketException('Connection refused to Supabase Functions Gateway');
+        throw const SocketException(
+            'Connection refused to Supabase Functions Gateway');
       };
 
       await expectLater(
@@ -227,14 +237,17 @@ void main() {
       expect(prefs.getString('auth_token'), 'persisted_bearer_jwt_123');
     });
 
-    test('deleteAccount server-side HTTP 500 error rethrows error, resets isLoading, and directly preserves SharedPreferences', () async {
+    test(
+        'deleteAccount server-side HTTP 500 error rethrows error, resets isLoading, and directly preserves SharedPreferences',
+        () async {
       SharedPreferences.setMockInitialValues({
         'is_logged_in': true,
         'user_id': 'user_500_fail',
         'user_email': 'err500@talkmate.ai',
         'auth_token': 'persisted_jwt_500',
       });
-      authController.setMockUser('user_500_fail', 'Err 500', 'err500@talkmate.ai');
+      authController.setMockUser(
+          'user_500_fail', 'Err 500', 'err500@talkmate.ai');
       authController.authService = MockAuthService();
       expect(authController.isLoggedIn, true);
 
@@ -242,7 +255,10 @@ void main() {
       authController.functionsInvoker = (fn) async {
         return FunctionResponse(
           status: 500,
-          data: {'error': 'Failed to clean up user database records. Account deletion aborted.'},
+          data: {
+            'error':
+                'Failed to clean up user database records. Account deletion aborted.'
+          },
         );
       };
 
@@ -265,14 +281,17 @@ void main() {
       expect(prefs.getString('auth_token'), 'persisted_jwt_500');
     });
 
-    test('deleteAccount authentication failure (HTTP 401) rethrows error, resets isLoading, and directly preserves SharedPreferences', () async {
+    test(
+        'deleteAccount authentication failure (HTTP 401) rethrows error, resets isLoading, and directly preserves SharedPreferences',
+        () async {
       SharedPreferences.setMockInitialValues({
         'is_logged_in': true,
         'user_id': 'user_401_fail',
         'user_email': 'err401@talkmate.ai',
         'auth_token': 'expired_jwt_sample',
       });
-      authController.setMockUser('user_401_fail', 'Err 401', 'err401@talkmate.ai');
+      authController.setMockUser(
+          'user_401_fail', 'Err 401', 'err401@talkmate.ai');
       authController.authService = MockAuthService();
       expect(authController.isLoggedIn, true);
 
@@ -298,17 +317,21 @@ void main() {
       expect(prefs.getString('user_id'), 'user_401_fail');
     });
 
-    test('deleteAccount connection timeout (TimeoutException) rethrows error, resets isLoading, and directly preserves SharedPreferences', () async {
+    test(
+        'deleteAccount connection timeout (TimeoutException) rethrows error, resets isLoading, and directly preserves SharedPreferences',
+        () async {
       SharedPreferences.setMockInitialValues({
         'is_logged_in': true,
         'user_id': 'user_timeout',
         'auth_token': 'persisted_jwt_timeout',
       });
-      authController.setMockUser('user_timeout', 'Timeout Test', 'timeout@talkmate.ai');
+      authController.setMockUser(
+          'user_timeout', 'Timeout Test', 'timeout@talkmate.ai');
       authController.authService = MockAuthService();
 
       authController.functionsInvoker = (fn) async {
-        throw TimeoutException('Client network connection timed out waiting for gateway');
+        throw TimeoutException(
+            'Client network connection timed out waiting for gateway');
       };
 
       await expectLater(
@@ -324,7 +347,9 @@ void main() {
       expect(prefs.getString('user_id'), 'user_timeout');
     });
 
-    test('deleteAccount confirmed server-side HTTP 200 success resets isLoading, sets isLoggedIn=false, and directly wipes SharedPreferences', () async {
+    test(
+        'deleteAccount confirmed server-side HTTP 200 success resets isLoading, sets isLoggedIn=false, and directly wipes SharedPreferences',
+        () async {
       SharedPreferences.setMockInitialValues({
         'is_logged_in': true,
         'user_id': 'user_success_wipe',
@@ -332,7 +357,8 @@ void main() {
         'user_name': 'Wipe Test',
         'auth_token': 'to_be_deleted_token',
       });
-      authController.setMockUser('user_success_wipe', 'Wipe Test', 'wipe@talkmate.ai');
+      authController.setMockUser(
+          'user_success_wipe', 'Wipe Test', 'wipe@talkmate.ai');
       authController.authService = MockAuthService();
       expect(authController.isLoggedIn, true);
 
@@ -340,7 +366,11 @@ void main() {
       authController.functionsInvoker = (fn) async {
         return FunctionResponse(
           status: 200,
-          data: {'success': true, 'message': 'Account and authentication identity successfully deleted'},
+          data: {
+            'success': true,
+            'message':
+                'Account and authentication identity successfully deleted'
+          },
         );
       };
 

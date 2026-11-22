@@ -1,18 +1,18 @@
 /// Represents the status of an upload task
 enum UploadTaskStatus {
-  queued,      // Waiting in queue
-  uploading,   // Currently uploading
-  completed,   // Successfully uploaded
-  paused,      // Paused by user or system
-  failed,      // Upload failed
-  cancelled    // User cancelled
+  queued, // Waiting in queue
+  uploading, // Currently uploading
+  completed, // Successfully uploaded
+  paused, // Paused by user or system
+  failed, // Upload failed
+  cancelled // User cancelled
 }
 
 /// Configuration for upload retry behavior
 class UploadRetryConfig {
   final int maxAttempts;
   final List<Duration> backoffDurations;
-  
+
   const UploadRetryConfig({
     this.maxAttempts = 3,
     this.backoffDurations = const [
@@ -21,7 +21,7 @@ class UploadRetryConfig {
       Duration(seconds: 10),
     ],
   });
-  
+
   /// Get backoff duration for attempt number (1-indexed)
   Duration getBackoffDuration(int attemptNumber) {
     if (attemptNumber <= 0) return Duration.zero;
@@ -43,7 +43,7 @@ class UploadTask {
   final String mediaType;
   final int fileSizeBytes;
   final DateTime createdAt;
-  
+
   UploadTaskStatus status;
   double progress;
   double? lastPersistedProgress;
@@ -73,22 +73,23 @@ class UploadTask {
     this.retryConfig = const UploadRetryConfig(),
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
-  
+
   /// Check if upload can be retried
   bool canRetry() {
-    return attemptCount < retryConfig.maxAttempts && status == UploadTaskStatus.failed;
+    return attemptCount < retryConfig.maxAttempts &&
+        status == UploadTaskStatus.failed;
   }
-  
+
   /// Get next retry delay
   Duration getNextRetryDelay() {
     return retryConfig.getBackoffDuration(attemptCount);
   }
-  
+
   /// Check if upload is complete
   bool isComplete() {
     return status == UploadTaskStatus.completed && uploadedUrl != null;
   }
-  
+
   @override
   String toString() {
     return 'UploadTask(taskId: $taskId, messageId: $messageId, status: $status, progress: $progress, attempts: $attemptCount)';
@@ -96,22 +97,18 @@ class UploadTask {
 }
 
 /// Priority for upload queue
-enum UploadPriority {
-  low,
-  normal,
-  high
-}
+enum UploadPriority { low, normal, high }
 
 /// Upload task with priority
 class PrioritizedUploadTask {
   final UploadTask task;
   final UploadPriority priority;
-  
+
   PrioritizedUploadTask({
     required this.task,
     this.priority = UploadPriority.normal,
   });
-  
+
   int get priorityValue {
     switch (priority) {
       case UploadPriority.low:

@@ -120,7 +120,8 @@ class CallManager extends GetxService
                 backgroundColor: const Color(0xFF1E1E2E),
                 title: const Row(
                   children: [
-                    Icon(Icons.warning_amber_rounded, color: Colors.orangeAccent),
+                    Icon(Icons.warning_amber_rounded,
+                        color: Colors.orangeAccent),
                     SizedBox(width: 8),
                     Text(
                       'End Active Call?',
@@ -135,7 +136,8 @@ class CallManager extends GetxService
                 actions: [
                   TextButton(
                     onPressed: () => Navigator.of(ctx).pop(false),
-                    child: const Text('Cancel', style: TextStyle(color: Colors.white70)),
+                    child: const Text('Cancel',
+                        style: TextStyle(color: Colors.white70)),
                   ),
                   ElevatedButton(
                     style: ElevatedButton.styleFrom(
@@ -151,7 +153,8 @@ class CallManager extends GetxService
             false;
 
         if (!shouldClose) {
-          debugPrint('📞 CallManager: User cancelled window close during active call.');
+          debugPrint(
+              '📞 CallManager: User cancelled window close during active call.');
           return;
         }
       }

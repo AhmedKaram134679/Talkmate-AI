@@ -22,7 +22,8 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
   final _formKey = GlobalKey<FormState>();
   final _passwordCtrl = TextEditingController();
   final _confirmPasswordCtrl = TextEditingController();
-  late final SupabaseClient _supabase; // ✅ Lazy init - prevents crash on instantiation
+  late final SupabaseClient
+      _supabase; // ✅ Lazy init - prevents crash on instantiation
 
   bool _isLoading = false;
   bool _showPassword = false;
@@ -41,10 +42,12 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
   void _initializeSupabase() {
     try {
       _supabase = Supabase.instance.client;
-      debugPrint('✅ ResetPasswordScreen: Supabase client initialized successfully');
+      debugPrint(
+          '✅ ResetPasswordScreen: Supabase client initialized successfully');
     } catch (e) {
       setState(() {
-        _errorMessage = 'System error: Cannot initialize authentication. Please try again.';
+        _errorMessage =
+            'System error: Cannot initialize authentication. Please try again.';
       });
       debugPrint('❌ ResetPasswordScreen: Failed to initialize Supabase: $e');
     }
@@ -55,12 +58,13 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
     try {
       // Check if recovery code was passed via Deep Link
       final recoveryCode = Get.arguments?['recoveryCode'] as String?;
-      
+
       if (recoveryCode != null && recoveryCode.isNotEmpty) {
-        debugPrint('🔄 ResetPasswordScreen: Recovery code received, performing PKCE exchange');
+        debugPrint(
+            '🔄 ResetPasswordScreen: Recovery code received, performing PKCE exchange');
         await _performCodeExchange(recoveryCode);
       }
-      
+
       // After code exchange (if any), check session
       await _checkSession();
     } catch (e) {
@@ -76,17 +80,17 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
   Future<void> _performCodeExchange(String code) async {
     try {
       debugPrint('🔄 Attempting PKCE code exchange...');
-      
+
       // Exchange code for session
       await _supabase.auth.exchangeCodeForSession(code);
       debugPrint('✅ PKCE code exchange successful');
-      
+
       // Verify session was created
       final session = _supabase.auth.currentSession;
       if (session == null) {
         throw Exception('Recovery session was not created after code exchange');
       }
-      
+
       debugPrint('✅ Recovery session created for user: ${session.user.id}');
     } catch (e) {
       debugPrint('❌ Code exchange failed: $e');
@@ -109,7 +113,8 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
         });
         debugPrint('ResetPasswordScreen: No active session found');
       } else {
-        debugPrint('✅ ResetPasswordScreen: Active session verified for user ${session.user.id}');
+        debugPrint(
+            '✅ ResetPasswordScreen: Active session verified for user ${session.user.id}');
       }
     } catch (e) {
       setState(() {
@@ -172,7 +177,8 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
       // Get current session
       final session = _supabase.auth.currentSession;
       if (session == null) {
-        throw Exception('No active session. Please use the password reset link from your email.');
+        throw Exception(
+            'No active session. Please use the password reset link from your email.');
       }
 
       // Update user password using Supabase
@@ -190,11 +196,11 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
       if (mounted) {
         final locale = Get.locale?.languageCode ?? 'en';
         final isArabic = locale == 'ar';
-        
+
         Get.snackbar(
           isArabic ? 'نجاح' : 'Success',
-          isArabic 
-              ? 'تم تغيير كلمة المرور بنجاح.' 
+          isArabic
+              ? 'تم تغيير كلمة المرور بنجاح.'
               : 'Your password has been reset successfully.',
           snackPosition: SnackPosition.BOTTOM,
           backgroundColor: Colors.green,
@@ -216,7 +222,7 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
       if (mounted) {
         final locale = Get.locale?.languageCode ?? 'en';
         final isArabic = locale == 'ar';
-        
+
         Get.snackbar(
           isArabic ? 'خطأ في المصادقة' : 'Authentication Error',
           friendlyMessage,
@@ -234,7 +240,7 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
       if (mounted) {
         final locale = Get.locale?.languageCode ?? 'en';
         final isArabic = locale == 'ar';
-        
+
         Get.snackbar(
           isArabic ? 'خطأ' : 'Error',
           friendlyMessage,
@@ -328,8 +334,7 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
                                     : Icons.visibility,
                               ),
                               onPressed: () {
-                                setState(
-                                    () => _showPassword = !_showPassword);
+                                setState(() => _showPassword = !_showPassword);
                               },
                             ),
                           ),
@@ -361,9 +366,8 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
                                     : Icons.visibility,
                               ),
                               onPressed: () {
-                                setState(() =>
-                                    _showConfirmPassword =
-                                        !_showConfirmPassword);
+                                setState(() => _showConfirmPassword =
+                                    !_showConfirmPassword);
                               },
                             ),
                           ),

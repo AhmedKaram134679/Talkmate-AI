@@ -110,7 +110,9 @@ class SupabaseUserRepository implements IUserRepository {
         'p_limit': limit,
       });
       if (rpcRes != null && rpcRes is List) {
-        var users = rpcRes.map((map) => AppUser.fromJson(map as Map<String, dynamic>)).toList();
+        var users = rpcRes
+            .map((map) => AppUser.fromJson(map as Map<String, dynamic>))
+            .toList();
         if (userIds != null && userIds.isNotEmpty) {
           users = users.where((u) => userIds.contains(u.id)).toList();
         }
@@ -118,7 +120,8 @@ class SupabaseUserRepository implements IUserRepository {
       }
       return [];
     } catch (e) {
-      debugPrint('⚠️ SupabaseUserRepo: search_users RPC error (type: ${e.runtimeType})');
+      debugPrint(
+          '⚠️ SupabaseUserRepo: search_users RPC error (type: ${e.runtimeType})');
       return [];
     }
   }
@@ -157,10 +160,18 @@ class SupabaseUserRepository implements IUserRepository {
     }
 
     await _retry(() async {
+      // 1. If photoUrl is supplied, enforce atomic server revision RPC
+      if (photoUrl != null && photoUrl.trim().isNotEmpty) {
+        await _client.rpc('update_profile_avatar_atomic', params: {
+          'p_user_id': userId,
+          'p_photo_url': photoUrl.trim(),
+        }).timeout(const Duration(seconds: 15));
+      }
+
+      // 2. Update ordinary text fields if present
       final Map<String, dynamic> data = {};
       if (displayName != null) data['username'] = displayName.trim();
       if (about != null) data['about'] = about.trim();
-      if (photoUrl != null) data['avatar_url'] = photoUrl.trim();
 
       if (data.isNotEmpty) {
         await _client
@@ -204,12 +215,14 @@ class SupabaseUserRepository implements IUserRepository {
       Map<String, dynamic> sub = {};
       try {
         final decodedStr = Uri.decodeFull(subscriptionJson);
-        final parsed = jsonDecode(decodedStr.startsWith('{') ? decodedStr : subscriptionJson);
+        final parsed = jsonDecode(
+            decodedStr.startsWith('{') ? decodedStr : subscriptionJson);
         if (parsed is Map) {
           sub = Map<String, dynamic>.from(parsed);
         }
       } catch (e) {
-        debugPrint('SupabaseUserRepository: failed to parse web push subscription JSON ($e)');
+        debugPrint(
+            'SupabaseUserRepository: failed to parse web push subscription JSON ($e)');
         sub = {'raw': subscriptionJson};
       }
 

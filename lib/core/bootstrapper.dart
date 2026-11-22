@@ -142,7 +142,8 @@ class AppBootstrapper {
         error: errorDetails.exception,
         stackTrace: errorDetails.stack,
       );
-      if (AppConfig.enableErrorTracking && FirebaseService.supportsCrashlytics) {
+      if (AppConfig.enableErrorTracking &&
+          FirebaseService.supportsCrashlytics) {
         FirebaseCrashlytics.instance.recordFlutterFatalError(errorDetails);
       }
     };
@@ -166,7 +167,8 @@ class AppBootstrapper {
         stackTrace: stack,
       );
 
-      if (AppConfig.enableErrorTracking && FirebaseService.supportsCrashlytics) {
+      if (AppConfig.enableErrorTracking &&
+          FirebaseService.supportsCrashlytics) {
         // Asynchronous errors are not automatically fatal; mark fatal only if critical system error
         final isFatal = error is OutOfMemoryError;
         FirebaseCrashlytics.instance.recordError(error, stack, fatal: isFatal);
@@ -206,10 +208,12 @@ class AppBootstrapper {
     final mediaInitializer = MediaServicesInitializer();
     await mediaInitializer.initialize();
     Get.put<MediaServicesInitializer>(mediaInitializer, permanent: true);
-    Get.put<BackgroundUploadService>(mediaInitializer.backgroundUpload, permanent: true);
+    Get.put<BackgroundUploadService>(mediaInitializer.backgroundUpload,
+        permanent: true);
     Get.put<MediaCacheManager>(mediaInitializer.cacheManager, permanent: true);
     Get.put<AudioQueueManager>(mediaInitializer.audioQueue, permanent: true);
-    Get.put<VoicePlaybackController>(VoicePlaybackController(), permanent: true);
+    Get.put<VoicePlaybackController>(VoicePlaybackController(),
+        permanent: true);
 
     // 7.05 Initialize Platform Background Services (Stage R25)
     CallForegroundService.init();
@@ -268,7 +272,9 @@ class AppBootstrapper {
     Get.put(SovereignFeedbackService(), permanent: true);
 
     // 11. Preferred orientations (Only lock on mobile handsets; allow free resize/rotation on tablets/desktop)
-    if (!kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS)) {
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS)) {
       await SystemChrome.setPreferredOrientations([
         DeviceOrientation.portraitUp,
         DeviceOrientation.portraitDown,

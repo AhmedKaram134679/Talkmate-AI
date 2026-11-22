@@ -33,7 +33,8 @@ class ForensicLogger {
   static String sanitizeExtra(String? extra) {
     if (extra == null || extra.isEmpty) return '';
     return extra.replaceAll(
-      RegExp(r'(token|code|key|secret|password|jwt|auth)=[^\s&,]+', caseSensitive: false),
+      RegExp(r'(token|code|key|secret|password|jwt|auth)=[^\s&,]+',
+          caseSensitive: false),
       '[REDACTED]',
     );
   }
@@ -60,7 +61,8 @@ class ForensicLogger {
     int? fileSize,
     String? extra,
   }) {
-    final effectiveLocalId = localId ?? (messageId.isNotEmpty ? messageId : 'N/A');
+    final effectiveLocalId =
+        localId ?? (messageId.isNotEmpty ? messageId : 'N/A');
     final effectiveFilename = filename ?? originalFileName ?? fileName ?? 'N/A';
     final effectiveLocalFilePath = sanitizePath(localFilePath ?? localPath);
     final effectiveUploadProgress = uploadProgress ?? 0.0;

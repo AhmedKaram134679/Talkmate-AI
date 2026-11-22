@@ -26,7 +26,8 @@ class VideoThumbnailHelper {
 
       final videoFile = File(videoPath);
       if (!videoFile.existsSync()) {
-        debugPrint('⚠️ [VideoThumbnailHelper] Video file not found: $videoPath');
+        debugPrint(
+            '⚠️ [VideoThumbnailHelper] Video file not found: $videoPath');
         return null;
       }
 
@@ -49,7 +50,8 @@ class VideoThumbnailHelper {
       try {
         await completer.future.timeout(const Duration(seconds: 3));
       } catch (_) {
-        debugPrint('⚠️ [VideoThumbnailHelper] Timeout waiting for video dimensions');
+        debugPrint(
+            '⚠️ [VideoThumbnailHelper] Timeout waiting for video dimensions');
       }
       await widthSub.cancel();
 
@@ -63,7 +65,8 @@ class VideoThumbnailHelper {
       // Take frame capture
       final Uint8List? frameBytes = await player.screenshot();
       if (frameBytes == null || frameBytes.isEmpty) {
-        debugPrint('⚠️ [VideoThumbnailHelper] Screenshot bytes are null or empty');
+        debugPrint(
+            '⚠️ [VideoThumbnailHelper] Screenshot bytes are null or empty');
         return null;
       }
 
@@ -90,7 +93,8 @@ class VideoThumbnailHelper {
 
       return thumbFile.path;
     } catch (e, st) {
-      debugPrint('❌ [VideoThumbnailHelper] Thumbnail generation failed: $e\n$st');
+      debugPrint(
+          '❌ [VideoThumbnailHelper] Thumbnail generation failed: $e\n$st');
       return null;
     } finally {
       if (player != null) {

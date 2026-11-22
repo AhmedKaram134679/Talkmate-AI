@@ -3,7 +3,7 @@ import 'package:get/get.dart';
 import 'package:talkmate_ai/utils/deep_link_logger.dart';
 
 /// Deep Link navigation queue for handling Deep Links before GetX Navigator is ready.
-/// 
+///
 /// Problem: When the app is launched via Deep Link (cold start), app_links may receive
 /// the URI before GetMaterialApp/GetX Navigator is fully initialized, causing:
 /// "You are trying to use contextless navigation without a GetMaterialApp or Get.key"
@@ -11,14 +11,14 @@ import 'package:talkmate_ai/utils/deep_link_logger.dart';
 /// Solution: Queue Deep Links until the app is ready, then execute them in order.
 class DeepLinkQueue {
   static final DeepLinkQueue _instance = DeepLinkQueue._internal();
-  
+
   factory DeepLinkQueue() => _instance;
-  
+
   DeepLinkQueue._internal();
 
   /// Queue of pending Deep Link navigation actions
   final List<_DeepLinkNavigation> _queue = [];
-  
+
   /// Whether the app is ready for navigation
   bool _isAppReady = false;
 
@@ -42,7 +42,8 @@ class DeepLinkQueue {
           arguments: arguments,
         ),
       );
-      DeepLinkLogger.log('DEFERRED_DEEP_LINK_STORED - queue size: ${_queue.length}');
+      DeepLinkLogger.log(
+          'DEFERRED_DEEP_LINK_STORED - queue size: ${_queue.length}');
       return true;
     }
   }
@@ -61,18 +62,20 @@ class DeepLinkQueue {
       return;
     }
 
-    DeepLinkLogger.log('PROCESSING_QUEUE - ${_queue.length} deferred Deep Link(s)');
-    
+    DeepLinkLogger.log(
+        'PROCESSING_QUEUE - ${_queue.length} deferred Deep Link(s)');
+
     // Process each queued navigation
     while (_queue.isNotEmpty) {
       final navigation = _queue.removeAt(0);
       DeepLinkLogger.log(
         'EXECUTING_QUEUED_DEEP_LINK - route: ${navigation.routeName}, args: ${DeepLinkLogger.sanitizeMap(navigation.arguments)}',
       );
-      
+
       try {
         _executeNavigation(navigation.routeName, navigation.arguments);
-        DeepLinkLogger.log('DEFERRED_DEEP_LINK_EXECUTED - route: ${navigation.routeName}');
+        DeepLinkLogger.log(
+            'DEFERRED_DEEP_LINK_EXECUTED - route: ${navigation.routeName}');
       } catch (e, st) {
         DeepLinkLogger.logException(
           'QUEUED_NAVIGATION_FAILED',

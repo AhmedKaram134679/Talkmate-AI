@@ -1983,8 +1983,7 @@ class CommunicationController extends GetxController
     // Creating an offer while we are mid-negotiation (have-local/have-remote)
     // throws and silently drops the camera upgrade. If not stable yet, retry
     // once shortly instead of dropping it.
-    if (pc.signalingState !=
-        webrtc.RTCSignalingState.RTCSignalingStateStable) {
+    if (pc.signalingState != webrtc.RTCSignalingState.RTCSignalingStateStable) {
       addLog(
           '⏳ [P4] Renegotiate deferred (state=${pc.signalingState?.name}). Retrying in 600ms...');
       Future.delayed(const Duration(milliseconds: 600), () {
@@ -2036,8 +2035,7 @@ class CommunicationController extends GetxController
     // [Perfect Negotiation] Glare handling for simultaneous renegotiation
     // (e.g. both peers enable the camera at the same time).
     final collision = sovereign.makingOffer ||
-        pc.signalingState !=
-            webrtc.RTCSignalingState.RTCSignalingStateStable;
+        pc.signalingState != webrtc.RTCSignalingState.RTCSignalingStateStable;
     if (collision) {
       if (!isPolite) {
         addLog(
@@ -2063,8 +2061,7 @@ class CommunicationController extends GetxController
 
     try {
       sovereign.isSettingRemoteAnswerPending = false;
-      await pc.setRemoteDescription(
-          webrtc.RTCSessionDescription(sdp, 'offer'));
+      await pc.setRemoteDescription(webrtc.RTCSessionDescription(sdp, 'offer'));
       addLog('📄 [P4] Renegotiation REMOTE_SDP_SET (offer).');
 
       final answer = await pc.createAnswer();
@@ -4246,7 +4243,8 @@ class CommunicationController extends GetxController
           _transitionToState(WebRTCLifecycle.active,
               source: 'media_flow_verified');
           _connectingWatchdogs[userId]?.cancel(); // [R31] Stop watchdog
-          _fastRecoveryWatchdogs[userId]?.cancel(); // [REPAIR P7] Stop fast-recovery
+          _fastRecoveryWatchdogs[userId]
+              ?.cancel(); // [REPAIR P7] Stop fast-recovery
           _markCallAsActiveIfReady();
         }
         return;

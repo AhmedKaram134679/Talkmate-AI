@@ -4,9 +4,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class ThemeController extends GetxController {
   static const String _themeKey = 'theme_mode';
-  
+
   final Rx<ThemeMode> _themeMode = ThemeMode.system.obs;
-  
+
   ThemeMode get themeMode => _themeMode.value;
   bool get isDarkMode => _themeMode.value == ThemeMode.dark;
   bool get isLightMode => _themeMode.value == ThemeMode.light;

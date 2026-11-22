@@ -38,7 +38,8 @@ Future<void> fcmBackgroundHandler(RemoteMessage message) async {
     try {
       await FirebaseService.initialize();
     } catch (e) {
-      AppLogger.warning('fcmBackgroundHandler FirebaseService init warning: $e');
+      AppLogger.warning(
+          'fcmBackgroundHandler FirebaseService init warning: $e');
     }
   }
   AppLogger.debug('Background message received');
@@ -53,7 +54,8 @@ Future<void> fcmBackgroundHandler(RemoteMessage message) async {
   try {
     await NotificationRouter.handle(message.data, source: 'background');
   } catch (e, stack) {
-    AppLogger.error('fcmBackgroundHandler internal error: $e', error: e, stackTrace: stack);
+    AppLogger.error('fcmBackgroundHandler internal error: $e',
+        error: e, stackTrace: stack);
   }
 }
 
@@ -353,13 +355,15 @@ class CallNotificationHandler {
     final senderName =
         (data['sender_name'] ?? data['senderName'] ?? 'TalkMate User')
             .toString();
-            
-    final rawVideo = data['is_video'] ?? data['isVideo'];
-    final bool isVideo = rawVideo is bool 
-        ? rawVideo 
-        : (rawVideo?.toString().toLowerCase() == 'true' || rawVideo?.toString() == '1');
 
-    debugPrint('📞 Incoming Call via Push: $callId from $senderName (Video: $isVideo)');
+    final rawVideo = data['is_video'] ?? data['isVideo'];
+    final bool isVideo = rawVideo is bool
+        ? rawVideo
+        : (rawVideo?.toString().toLowerCase() == 'true' ||
+            rawVideo?.toString() == '1');
+
+    debugPrint(
+        '📞 Incoming Call via Push: $callId from $senderName (Video: $isVideo)');
 
     if (callId.isNotEmpty && senderId.isNotEmpty) {
       await CallNotificationManager.instance.showIncomingCall(
@@ -602,7 +606,8 @@ class MessagingService {
           final lastSub = prefs.getString(cacheKey);
           if (subscriptionJson != lastSub) {
             final Map<String, dynamic> subMap = jsonDecode(subscriptionJson);
-            final pushEndpoint = (subMap['endpoint'] as String?) ?? 'web_push_$deviceId';
+            final pushEndpoint =
+                (subMap['endpoint'] as String?) ?? 'web_push_$deviceId';
 
             await Get.find<IUserRepository>().addFcmToken(
               userId,

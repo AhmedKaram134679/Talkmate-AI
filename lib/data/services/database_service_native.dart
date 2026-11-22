@@ -41,22 +41,26 @@ CREATE TABLE local_sync_actions (
       await db.execute(
           'CREATE INDEX idx_sync_actions_created ON local_sync_actions(created_at)');
     }
-    
+
     // Migration V3: Add media tracking fields (VIDEO_TRACE_DB_SAVE)
     if (oldVersion < 3) {
       try {
         // Check if columns already exist before adding them
         final columns = await db.rawQuery('PRAGMA table_info(local_messages)');
-        final columnNames = (columns as List).map((col) => col['name'] as String).toList();
-        
+        final columnNames =
+            (columns as List).map((col) => col['name'] as String).toList();
+
         if (!columnNames.contains('local_file_path')) {
-          await db.execute('ALTER TABLE local_messages ADD COLUMN local_file_path TEXT');
+          await db.execute(
+              'ALTER TABLE local_messages ADD COLUMN local_file_path TEXT');
         }
         if (!columnNames.contains('original_file_name')) {
-          await db.execute('ALTER TABLE local_messages ADD COLUMN original_file_name TEXT');
+          await db.execute(
+              'ALTER TABLE local_messages ADD COLUMN original_file_name TEXT');
         }
         if (!columnNames.contains('upload_progress')) {
-          await db.execute('ALTER TABLE local_messages ADD COLUMN upload_progress REAL DEFAULT 0.0');
+          await db.execute(
+              'ALTER TABLE local_messages ADD COLUMN upload_progress REAL DEFAULT 0.0');
         }
       } catch (e) {
         // Columns might already exist, silently continue

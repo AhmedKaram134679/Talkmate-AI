@@ -112,60 +112,73 @@ class SupabaseChatRepository implements IChatRepository {
 
   @override
   Stream<List<Chat>> watchUserChats(String userId) {
-    return _client
-        .from('conversation_participants')
-        .stream(primaryKey: ['conversation_id', 'user_id'])
-        .eq('user_id', userId)
-        .asyncMap((participantRecords) async {
-          if (participantRecords.isEmpty) return [];
+    // 1. Stream membership of current user to detect chats joined/left/updated.
+    // This is strictly scoped by user_id = auth.uid() at the subscription filter.
+    final participantsStream = _client.from('conversation_participants').stream(
+        primaryKey: ['conversation_id', 'user_id']).eq('user_id', userId);
 
-          final chatIds =
-              participantRecords.map((r) => r['conversation_id']).toList();
+    // 2. Stream conversations table so metadata updates (e.g. last_message_time,
+    //    last_message_text, last_message_sender_id) trigger reactive updates immediately.
+    // PostgreSQL RLS (conversations_select) strictly enforces that the client socket
+    // receives events only for conversations where the user is creator or participant.
+    final conversationsStream =
+        _client.from('conversations').stream(primaryKey: ['id']);
 
-          final chatsResponse = await _client
-              .from('conversations')
-              .select()
-              .filter('id', 'in', chatIds)
-              .order('last_message_time', ascending: false);
+    return Rx.combineLatest2<List<Map<String, dynamic>>,
+        List<Map<String, dynamic>>, List<Map<String, dynamic>>>(
+      participantsStream,
+      conversationsStream,
+      (participantRecords, convRecords) => participantRecords,
+    ).asyncMap((participantRecords) async {
+      if (participantRecords.isEmpty) return [];
 
-          // Fetch participants for these chats to populate participantIds and user settings
-          final allParticipants = await _client
-              .from('conversation_participants')
-              .select(
-                  'conversation_id, user_id, is_pinned, is_muted, mute_until, is_archived')
-              .filter('conversation_id', 'in', chatIds);
+      final chatIds =
+          participantRecords.map((r) => r['conversation_id']).toList();
 
-          final participantsMap = <String, List<String>>{};
-          final userSettingsMap = <String, Map<String, dynamic>>{};
-          final currentUserId = userId;
+      final chatsResponse = await _client
+          .from('conversations')
+          .select()
+          .filter('id', 'in', chatIds)
+          .order('last_message_time', ascending: false);
 
-          for (final p in (allParticipants as List)) {
-            final participantMap = p as Map<String, dynamic>;
-            final cid = participantMap['conversation_id'] as String;
-            final uid = participantMap['user_id'] as String;
-            participantsMap.putIfAbsent(cid, () => []).add(uid);
+      // Fetch participants for these chats to populate participantIds and user settings
+      final allParticipants = await _client
+          .from('conversation_participants')
+          .select(
+              'conversation_id, user_id, is_pinned, is_muted, mute_until, is_archived')
+          .filter('conversation_id', 'in', chatIds);
 
-            if (uid == currentUserId) {
-              userSettingsMap[cid] = {
-                'is_pinned': participantMap['is_pinned'],
-                'is_muted': participantMap['is_muted'],
-                'mute_until': participantMap['mute_until'],
-                'is_archived': participantMap['is_archived'],
-              };
-            }
-          }
+      final participantsMap = <String, List<String>>{};
+      final userSettingsMap = <String, Map<String, dynamic>>{};
+      final currentUserId = userId;
 
-          return chatsResponse.map((map) {
-            final cid = map['id'] as String;
-            final pIds = participantsMap[cid] ?? [];
-            final settings = userSettingsMap[cid] ?? {};
+      for (final p in (allParticipants as List)) {
+        final participantMap = p as Map<String, dynamic>;
+        final cid = participantMap['conversation_id'] as String;
+        final uid = participantMap['user_id'] as String;
+        participantsMap.putIfAbsent(cid, () => []).add(uid);
 
-            return Chat.fromJson(
-              {...map, 'participant_ids': pIds, ...settings},
-              cid,
-            );
-          }).toList();
-        });
+        if (uid == currentUserId) {
+          userSettingsMap[cid] = {
+            'is_pinned': participantMap['is_pinned'],
+            'is_muted': participantMap['is_muted'],
+            'mute_until': participantMap['mute_until'],
+            'is_archived': participantMap['is_archived'],
+          };
+        }
+      }
+
+      return chatsResponse.map((map) {
+        final cid = map['id'] as String;
+        final pIds = participantsMap[cid] ?? [];
+        final settings = userSettingsMap[cid] ?? {};
+
+        return Chat.fromJson(
+          {...map, 'participant_ids': pIds, ...settings},
+          cid,
+        );
+      }).toList();
+    });
   }
 
   @override
@@ -232,13 +245,24 @@ class SupabaseChatRepository implements IChatRepository {
     String? description,
     String? photoUrl,
   }) async {
+    // 1. If photoUrl is supplied, enforce atomic server revision RPC
+    if (photoUrl != null && photoUrl.trim().isNotEmpty) {
+      await _client.rpc('update_group_avatar_atomic', params: {
+        'p_chat_id': chatId,
+        'p_photo_url': photoUrl.trim(),
+      }).timeout(const Duration(seconds: 15));
+    }
+
+    // 2. Update text fields if present
     final updates = <String, dynamic>{};
     if (name != null) updates['group_name'] = name;
     if (description != null) updates['group_description'] = description;
-    if (photoUrl != null) updates['group_photo_url'] = photoUrl;
-
     if (updates.isNotEmpty) {
-      await _client.from('conversations').update(updates).eq('id', chatId);
+      await _client
+          .from('conversations')
+          .update(updates)
+          .eq('id', chatId)
+          .timeout(const Duration(seconds: 15));
     }
   }
 

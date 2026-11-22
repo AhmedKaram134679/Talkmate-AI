@@ -4,7 +4,9 @@ import 'package:talkmate_ai/utils/forensic_logger.dart';
 
 void main() {
   group('SEC-06: DeepLinkLogger Sanitization Tests', () {
-    test('sanitizeMap recursively redacts sensitive keys in nested maps and lists', () {
+    test(
+        'sanitizeMap recursively redacts sensitive keys in nested maps and lists',
+        () {
       final args = <String, dynamic>{
         'recoveryCode': 'super_sensitive_code_98765',
         'chatId': 'safe-uuid-123',
@@ -66,7 +68,8 @@ void main() {
   });
 
   group('SEC-07: ForensicLogger Sanitization Tests', () {
-    test('sanitizeUrl strips signed tokens, fragments, and query parameters', () {
+    test('sanitizeUrl strips signed tokens, fragments, and query parameters',
+        () {
       const signedUrl =
           'https://icdbbfsjbslzctshxytd.supabase.co/storage/v1/object/sign/talkmate/user_1/photo.jpg?token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.sensitive_signature#section';
 
@@ -83,8 +86,10 @@ void main() {
       );
     });
 
-    test('sanitizeUrl strictly strips user credentials (username and password)', () {
-      const credentialUrl = 'https://admin:super_secret_password@example.com:8080/path/to/resource?query=1';
+    test('sanitizeUrl strictly strips user credentials (username and password)',
+        () {
+      const credentialUrl =
+          'https://admin:super_secret_password@example.com:8080/path/to/resource?query=1';
 
       final sanitized = ForensicLogger.sanitizeUrl(credentialUrl);
 

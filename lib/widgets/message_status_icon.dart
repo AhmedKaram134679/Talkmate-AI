@@ -48,6 +48,6 @@ class MessageStatusIcon extends StatelessWidget {
   }
 }
 
-// Map the data model MessageStatus to UI MessageState if needed, 
-// or update the Screen to use data model directly. 
+// Map the data model MessageStatus to UI MessageState if needed,
+// or update the Screen to use data model directly.
 // Given the existing ChatController.MessageState enum, I'll extend it.

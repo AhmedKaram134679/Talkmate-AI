@@ -1,14 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:talkmate_ai/controllers/auth_controller.dart';
+import 'package:talkmate_ai/controllers/chat_controller.dart';
 import 'package:talkmate_ai/controllers/language_controller.dart';
 import 'package:talkmate_ai/controllers/theme_controller.dart';
-import 'package:talkmate_ai/data/models/chat_model.dart' as chat_models;
+import 'package:talkmate_ai/data/models/chat_model.dart' as data_chat;
 import 'package:talkmate_ai/data/repositories/contracts/i_chat_repository.dart';
 import 'package:talkmate_ai/localization/app_localizations.dart';
 import 'package:talkmate_ai/models/chat_model.dart' as ui_models;
 import 'package:talkmate_ai/screens/chat_screen.dart';
 import 'package:talkmate_ai/screens/create_group_screen.dart';
+import 'package:talkmate_ai/widgets/common/app_avatar.dart';
 
 class GroupsScreen extends StatefulWidget {
   const GroupsScreen({super.key});
@@ -80,7 +82,117 @@ class _GroupsScreenState extends State<GroupsScreen> {
       return _buildEmpty(context,
           message: AppLocalizations.of(context).pleaseLoginToView);
     }
-    return StreamBuilder<List<chat_models.Chat>>(
+
+    if (Get.isRegistered<ChatController>()) {
+      final chatCtrl = Get.find<ChatController>();
+      return Obx(() {
+        if (chatCtrl.isLoading && chatCtrl.chats.isEmpty) {
+          return const Center(child: CircularProgressIndicator());
+        }
+
+        // Authoritative group selection from centralized complete chat collection
+        final groups = chatCtrl.chats
+            .where((c) => c.type == ui_models.ChatType.group)
+            .toList(growable: false);
+
+        if (groups.isEmpty) {
+          return _buildEmpty(context);
+        }
+
+        return ListView.builder(
+          itemCount: groups.length,
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          itemBuilder: (context, index) {
+            final g = groups[index];
+            final rev = g.metadata?['groupPhotoRevision'];
+            final int revisionVal = (rev is num) ? rev.toInt() : 0;
+
+            return Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              child: Card(
+                elevation: 0,
+                color: theme.colorScheme.surfaceContainerHighest
+                    .withValues(alpha: 0.2),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20),
+                  side: BorderSide(
+                      color: theme.colorScheme.outlineVariant
+                          .withValues(alpha: 0.5)),
+                ),
+                child: ListTile(
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                  leading: StreamBuilder<data_chat.Chat?>(
+                    stream: Get.find<IChatRepository>().watchById(g.id),
+                    builder: (context, snap) {
+                      final livePhoto = snap.data?.groupPhotoUrl;
+                      final effectiveUrl =
+                          (livePhoto != null && livePhoto.isNotEmpty)
+                              ? livePhoto
+                              : g.avatar;
+                      final liveRev = snap.data?.groupPhotoRevision;
+                      final effectiveRev = (liveRev != null && liveRev > 0)
+                          ? liveRev
+                          : revisionVal;
+
+                      return AppAvatar(
+                        key: ValueKey(
+                            'group_tile_${g.id}_${effectiveUrl}_$effectiveRev'),
+                        imageUrl: effectiveUrl,
+                        initials:
+                            g.name.isNotEmpty ? g.name[0].toUpperCase() : 'G',
+                        radius: 28,
+                        imageVersion:
+                            effectiveRev > 0 ? effectiveRev.toString() : null,
+                        heroTag: 'groups_avatar_list_${g.id}',
+                        defaultIcon: Icons.groups_rounded,
+                      );
+                    },
+                  ),
+                  title: Text(
+                    g.name.isNotEmpty ? g.name : 'مجموعة',
+                    style: const TextStyle(
+                        fontWeight: FontWeight.bold, fontSize: 16),
+                  ),
+                  subtitle: Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Row(
+                      children: [
+                        Icon(Icons.people_outline,
+                            size: 14, color: theme.hintColor),
+                        const SizedBox(width: 4),
+                        Text('${g.participantIds.length} عضو',
+                            style: TextStyle(color: theme.hintColor)),
+                      ],
+                    ),
+                  ),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.arrow_forward_ios, size: 16),
+                    onPressed: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => ChatScreen(chat: g),
+                        ),
+                      );
+                    },
+                  ),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => ChatScreen(chat: g),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            );
+          },
+        );
+      });
+    }
+
+    // Fallback if ChatController is not registered (e.g. isolated test environments)
+    return StreamBuilder<List<dynamic>>(
       stream: Get.find<IChatRepository>().watchUserChatsNoOrder(uid),
       builder: (context, snap) {
         if (snap.connectionState == ConnectionState.waiting) {
@@ -97,6 +209,7 @@ class _GroupsScreenState extends State<GroupsScreen> {
           padding: const EdgeInsets.symmetric(vertical: 12),
           itemBuilder: (context, index) {
             final g = groups[index];
+            final rev = g.groupPhotoRevision;
             return Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
               child: Card(
@@ -112,18 +225,16 @@ class _GroupsScreenState extends State<GroupsScreen> {
                 child: ListTile(
                   contentPadding:
                       const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  leading: Hero(
-                    tag: 'groups_avatar_list_${g.id}',
-                    child: CircleAvatar(
-                      radius: 28,
-                      backgroundColor: theme.colorScheme.primaryContainer,
-                      child: Text(
-                        (g.groupName ?? 'G')[0].toUpperCase(),
-                        style: TextStyle(
-                            color: theme.colorScheme.onPrimaryContainer,
-                            fontWeight: FontWeight.bold),
-                      ),
-                    ),
+                  leading: AppAvatar(
+                    imageUrl: g.groupPhotoUrl,
+                    initials: (g.groupName != null && g.groupName!.isNotEmpty)
+                        ? g.groupName![0].toUpperCase()
+                        : 'G',
+                    radius: 28,
+                    imageVersion:
+                        (rev is num && rev > 0) ? rev.toString() : null,
+                    heroTag: 'groups_avatar_list_${g.id}',
+                    defaultIcon: Icons.groups_rounded,
                   ),
                   title: Text(
                     g.groupName ?? 'مجموعة',
@@ -147,14 +258,32 @@ class _GroupsScreenState extends State<GroupsScreen> {
                     onPressed: () {
                       Navigator.of(context).push(
                         MaterialPageRoute(
-                            builder: (_) => ChatScreen(chat: _toUiChat(g))),
+                          builder: (_) => ChatScreen(
+                            chat: ui_models.ChatModel(
+                              id: g.id,
+                              name: g.groupName ?? 'مجموعة',
+                              type: ui_models.ChatType.group,
+                              avatar: g.groupPhotoUrl,
+                              participantIds: g.participantIds,
+                            ),
+                          ),
+                        ),
                       );
                     },
                   ),
                   onTap: () {
                     Navigator.of(context).push(
                       MaterialPageRoute(
-                          builder: (_) => ChatScreen(chat: _toUiChat(g))),
+                        builder: (_) => ChatScreen(
+                          chat: ui_models.ChatModel(
+                            id: g.id,
+                            name: g.groupName ?? 'مجموعة',
+                            type: ui_models.ChatType.group,
+                            avatar: g.groupPhotoUrl,
+                            participantIds: g.participantIds,
+                          ),
+                        ),
+                      ),
                     );
                   },
                 ),
@@ -195,15 +324,6 @@ class _GroupsScreenState extends State<GroupsScreen> {
           )
         ],
       ),
-    );
-  }
-
-  ui_models.ChatModel _toUiChat(chat_models.Chat c) {
-    return ui_models.ChatModel(
-      id: c.id,
-      name: c.groupName ?? AppLocalizations.of(context).group,
-      type: ui_models.ChatType.group,
-      participantIds: c.participantIds,
     );
   }
 }

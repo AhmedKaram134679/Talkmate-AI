@@ -10,7 +10,9 @@ import 'package:talkmate_ai/config/app_config.dart';
 import 'package:talkmate_ai/config/theme_config.dart';
 import 'package:talkmate_ai/controllers/theme_controller.dart';
 import 'package:talkmate_ai/core/app_brain/adaptive/adaptive_controller.dart';
+import 'package:talkmate_ai/data/models/chat_model.dart' as data_chat;
 import 'package:talkmate_ai/data/models/user_model.dart' as data_user;
+import 'package:talkmate_ai/data/repositories/contracts/i_chat_repository.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_user_repository.dart';
 import 'package:talkmate_ai/services/call/call_manager.dart';
 import 'package:talkmate_ai/services/observability/analytics_service.dart';
@@ -23,6 +25,7 @@ import '../controllers/language_controller.dart';
 import '../localization/app_localizations.dart';
 import '../models/chat_model.dart';
 import '../models/user_model.dart' as ui_user;
+import '../widgets/common/app_avatar.dart';
 import '../widgets/communication/presence_indicator_widget.dart';
 import 'chat_screen.dart';
 
@@ -646,22 +649,75 @@ class _ChatsScreenState extends State<ChatsScreen> {
   }
 
   Widget _buildChatAvatar(ChatModel chat) {
-    if (chat.avatar != null && chat.avatar!.isNotEmpty) {
-      return Hero(
-        tag: 'chat_avatar_list_${chat.id.isEmpty ? chat.hashCode : chat.id}',
-        child: Container(
-          width: 56,
-          height: 56,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            image: DecorationImage(
-                image: AssetImage(chat.avatar!), fit: BoxFit.cover),
-            border: Border.all(color: Theme.of(context).dividerColor, width: 1),
-          ),
-        ),
+    final heroTag =
+        'chat_avatar_list_${chat.id.isEmpty ? chat.hashCode : chat.id}';
+
+    if (!chat.isGroup) {
+      final me = authController.userId;
+      final otherId = chat.participantIds.firstWhere(
+        (id) => id != me,
+        orElse: () => '',
       );
+
+      if (otherId.isNotEmpty) {
+        return StreamBuilder<data_user.AppUser?>(
+          stream: Get.find<IUserRepository>().watchById(otherId),
+          builder: (context, snap) {
+            final livePhoto = snap.data?.photoUrl;
+            final effectiveUrl = (livePhoto != null && livePhoto.isNotEmpty)
+                ? livePhoto
+                : chat.avatar;
+            final liveName = snap.data?.displayName;
+            final effectiveName = (liveName != null && liveName.isNotEmpty)
+                ? liveName
+                : chat.name;
+
+            return AppAvatar(
+              imageUrl: effectiveUrl,
+              initials: effectiveName.isNotEmpty ? effectiveName[0] : null,
+              radius: 28,
+              heroTag: heroTag,
+              defaultIcon: Icons.person_rounded,
+            );
+          },
+        );
+      }
+    } else {
+      if (chat.id.isNotEmpty) {
+        return StreamBuilder<data_chat.Chat?>(
+          stream: Get.find<IChatRepository>().watchById(chat.id),
+          builder: (context, snap) {
+            final livePhoto = snap.data?.groupPhotoUrl;
+            final effectiveUrl = (livePhoto != null && livePhoto.isNotEmpty)
+                ? livePhoto
+                : chat.avatar;
+            final liveName = snap.data?.groupName;
+            final effectiveName = (liveName != null && liveName.isNotEmpty)
+                ? liveName
+                : chat.name;
+
+            return AppAvatar(
+              imageUrl: effectiveUrl,
+              initials: effectiveName.isNotEmpty ? effectiveName[0] : null,
+              radius: 28,
+              imageVersion: (snap.data?.groupPhotoRevision ?? 0) > 0
+                  ? snap.data!.groupPhotoRevision.toString()
+                  : null,
+              heroTag: heroTag,
+              defaultIcon: Icons.groups_rounded,
+            );
+          },
+        );
+      }
     }
-    return _buildDefaultAvatar(chat);
+
+    return AppAvatar(
+      imageUrl: chat.avatar,
+      initials: chat.name.isNotEmpty ? chat.name[0] : null,
+      radius: 28,
+      heroTag: heroTag,
+      defaultIcon: chat.isGroup ? Icons.groups_rounded : Icons.person_rounded,
+    );
   }
 
   Widget _buildDefaultAvatar(ChatModel chat) {

@@ -22,7 +22,8 @@ class SupabaseTypingRepository implements ITypingRepository {
       _activeChannels[chatId] = channel;
       channel.subscribe((status, [error]) {
         if (status == RealtimeSubscribeStatus.channelError) {
-          debugPrint('⚠️ [SupabaseTypingRepository] Channel error for typing:$chatId: $error');
+          debugPrint(
+              '⚠️ [SupabaseTypingRepository] Channel error for typing:$chatId: $error');
         }
       });
     }

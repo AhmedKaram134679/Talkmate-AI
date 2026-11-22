@@ -7,14 +7,16 @@ class ErrorMessages {
   static const Map<String, Map<String, String>> _errorMap = {
     // Email rate limit errors
     'over_email_send_rate_limit': {
-      'en': 'Too many password reset requests. Please try again in a few minutes.',
-      'ar': 'عدد طلبات كثير جداً لاستعادة كلمة المرور. يرجى المحاولة مرة أخرى بعد دقائق قليلة.',
+      'en':
+          'Too many password reset requests. Please try again in a few minutes.',
+      'ar':
+          'عدد طلبات كثير جداً لاستعادة كلمة المرور. يرجى المحاولة مرة أخرى بعد دقائق قليلة.',
     },
     'email_rate_limit_exceeded': {
       'en': 'Email limit exceeded. Please try again later.',
       'ar': 'تم تجاوز حد الرسائل. يرجى المحاولة لاحقاً.',
     },
-    
+
     // Authentication errors
     'invalid_credentials': {
       'en': 'Invalid email or password.',
@@ -28,21 +30,25 @@ class ErrorMessages {
       'en': 'This email is already registered.',
       'ar': 'هذا البريد الإلكتروني مسجل بالفعل.',
     },
-    
+
     // Password reset errors
     'invalid_recovery_token': {
-      'en': 'This password reset link is invalid or expired. Please request a new one.',
-      'ar': 'رابط استعادة كلمة المرور هذا غير صالح أو انتهت صلاحيته. يرجى طلب رابط جديد.',
+      'en':
+          'This password reset link is invalid or expired. Please request a new one.',
+      'ar':
+          'رابط استعادة كلمة المرور هذا غير صالح أو انتهت صلاحيته. يرجى طلب رابط جديد.',
     },
     'recovery_token_expired': {
       'en': 'Password reset link has expired. Please request a new one.',
       'ar': 'انتهت صلاحية رابط استعادة كلمة المرور. يرجى طلب رابط جديد.',
     },
     'weak_password': {
-      'en': 'Password is too weak. Use at least 8 characters with uppercase, lowercase, and numbers.',
-      'ar': 'كلمة المرور ضعيفة جداً. استخدم 8 أحرف على الأقل مع أحرف كبيرة وصغيرة وأرقام.',
+      'en':
+          'Password is too weak. Use at least 8 characters with uppercase, lowercase, and numbers.',
+      'ar':
+          'كلمة المرور ضعيفة جداً. استخدم 8 أحرف على الأقل مع أحرف كبيرة وصغيرة وأرقام.',
     },
-    
+
     // Session errors
     'session_not_found': {
       'en': 'Your session has expired. Please log in again.',
@@ -52,7 +58,7 @@ class ErrorMessages {
       'en': 'Your session is invalid. Please log in again.',
       'ar': 'جلستك غير صالحة. يرجى تسجيل الدخول مرة أخرى.',
     },
-    
+
     // Network errors
     'network_error': {
       'en': 'Network error. Please check your connection.',
@@ -65,7 +71,7 @@ class ErrorMessages {
   };
 
   /// Get user-friendly error message
-  /// 
+  ///
   /// - Extracts the current app language (en/ar)
   /// - Maps the error code/message to user-friendly text
   /// - Returns a helpful message the user can understand
@@ -77,6 +83,15 @@ class ErrorMessages {
     // Handle AuthApiException specifically
     if (error is AuthApiException) {
       return _handleAuthApiException(error, isArabic);
+    }
+
+    if (error is PostgrestException) {
+      if (error.code == 'PGRST202') {
+        return isArabic
+            ? 'وظيفة الخادم غير متوفرة أو لم يتم تطبيق التحديثات البرمجية على قاعدة البيانات بعد.'
+            : 'Server function not found. Database migration may still need to be applied.';
+      }
+      return error.message;
     }
 
     // Handle generic exceptions
@@ -97,17 +112,15 @@ class ErrorMessages {
 
     // Check if we have a mapped error
     if (_errorMap.containsKey(errorCode)) {
-      return isArabic 
-          ? _errorMap[errorCode]!['ar']! 
+      return isArabic
+          ? _errorMap[errorCode]!['ar']!
           : _errorMap[errorCode]!['en']!;
     }
 
     // Try to match error message patterns
     for (final entry in _errorMap.entries) {
       if (errorMessage.contains(entry.key.toLowerCase())) {
-        return isArabic 
-            ? entry.value['ar']! 
-            : entry.value['en']!;
+        return isArabic ? entry.value['ar']! : entry.value['en']!;
       }
     }
 
@@ -168,7 +181,8 @@ class ErrorMessages {
       }
 
       // Invalid recovery link
-      if (errorMessage.contains('recovery') && errorMessage.contains('invalid')) {
+      if (errorMessage.contains('recovery') &&
+          errorMessage.contains('invalid')) {
         return isArabic
             ? 'رابط استعادة كلمة المرور غير صحيح أو انتهت صلاحيته.'
             : 'Password reset link is invalid or expired.';
@@ -186,7 +200,8 @@ class ErrorMessages {
     if (error is AuthApiException) {
       final errorMessage = error.message.toLowerCase();
 
-      if (errorMessage.contains('invalid') || errorMessage.contains('credentials')) {
+      if (errorMessage.contains('invalid') ||
+          errorMessage.contains('credentials')) {
         return isArabic
             ? 'البريد الإلكتروني أو كلمة المرور غير صحيحة.'
             : 'Email or password is incorrect.';

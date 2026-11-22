@@ -26,7 +26,8 @@ class ItEnv {
   static String get supabaseAnonKey => supabasePublishableKey;
 
   static String get testUserEmail =>
-      Platform.environment['TALKMATE_IT_USER_EMAIL'] ?? 'it_tester@talkmate.staging';
+      Platform.environment['TALKMATE_IT_USER_EMAIL'] ??
+      'it_tester@talkmate.staging';
 
   static String get testUserPassword =>
       Platform.environment['TALKMATE_IT_USER_PASSWORD'] ?? 'TestPassword123!';

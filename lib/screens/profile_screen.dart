@@ -11,6 +11,7 @@ import 'package:talkmate_ai/data/models/user_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_user_repository.dart';
 import 'package:talkmate_ai/localization/app_localizations.dart';
 import 'package:talkmate_ai/services/call/call_manager.dart';
+import 'package:talkmate_ai/widgets/common/app_avatar.dart';
 
 class ProfileScreen extends StatefulWidget {
   final String? userId; // If null, show current user profile
@@ -28,10 +29,53 @@ class _ProfileScreenState extends State<ProfileScreen> {
   bool _loading = true;
   AppUser? _user;
 
+  StreamSubscription<AppUser?>? _userSub;
+  Worker? _tabActivationWorker;
+
   @override
   void initState() {
     super.initState();
     _loadUser();
+    _subscribeUser();
+    _listenToTabActivation();
+  }
+
+  void _listenToTabActivation() {
+    final isMe = widget.userId == null || widget.userId == _auth.userId;
+    if (isMe) {
+      _tabActivationWorker = ever<int>(_auth.activeMainTabIndexRx, (index) {
+        if (index == 4 && mounted) {
+          _loadUser();
+        }
+      });
+    }
+  }
+
+  void _subscribeUser() {
+    final uid = widget.userId;
+    // For other users, subscribe to their user profile stream
+    if (uid != null && uid.isNotEmpty && uid != _auth.userId) {
+      _userSub = _userRepo.watchById(uid).listen((updatedUser) {
+        if (mounted && updatedUser != null) {
+          setState(() {
+            if (_user == null ||
+                updatedUser.avatarRevision >= _user!.avatarRevision) {
+              _user = updatedUser;
+            }
+          });
+        }
+      });
+    } else {
+      // For current user (isMe), AuthController is the single authoritative reactive owner.
+      // Do NOT create a duplicate subscription here.
+    }
+  }
+
+  @override
+  void dispose() {
+    _tabActivationWorker?.dispose();
+    _userSub?.cancel();
+    super.dispose();
   }
 
   Future<void> _loadUser() async {
@@ -39,18 +83,27 @@ class _ProfileScreenState extends State<ProfileScreen> {
       final uid = widget.userId ?? _auth.userId;
       if (uid.isEmpty) return;
 
+      // For current user, ensure AuthController also proactively updates its authoritative state
+      if (widget.userId == null || widget.userId == _auth.userId) {
+        unawaited(_auth.refreshOwnProfile());
+      }
+
       final user = await _userRepo.getById(uid);
-      if (mounted) {
+      if (mounted && user != null) {
         setState(() {
-          _user = user;
-          _loading = false;
+          if (_user == null || user.avatarRevision >= _user!.avatarRevision) {
+            _user = user;
+          }
         });
       }
     } catch (e) {
       if (mounted) {
-        setState(() => _loading = false);
         final l10n = AppLocalizations.of(context);
         Get.snackbar(l10n.error, 'Failed to load user data');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _loading = false);
       }
     }
   }
@@ -125,58 +178,61 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 border: Border.all(
                     color: theme.dividerColor.withValues(alpha: 0.1)),
               ),
-              child: Column(
-                children: [
-                  Container(
-                    width: 100,
-                    height: 100,
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.primaryContainer
-                          .withValues(alpha: 0.5),
-                      shape: BoxShape.circle,
+              child: Obx(() {
+                final displayPhoto = isMe ? _auth.userPhoto : _user?.photoUrl;
+                final displayName = isMe
+                    ? _auth.userName
+                    : (_user?.displayName ?? l10n.unknown);
+                final revision =
+                    isMe ? _auth.avatarRevision : (_user?.avatarRevision ?? 0);
+
+                return Column(
+                  children: [
+                    AppAvatar(
+                      key: ValueKey(
+                          'profile_avatar_${isMe ? _auth.userId : widget.userId}_${displayPhoto}_$revision'),
+                      imageUrl: displayPhoto,
+                      initials: isMe
+                          ? (_auth.userName.isNotEmpty
+                              ? _auth.userName[0].toUpperCase()
+                              : 'U')
+                          : (_user?.initials ?? 'U'),
+                      radius: 50,
+                      imageVersion: revision.toString(),
                     ),
-                    child:
-                        (_user?.photoUrl != null && _user!.photoUrl!.isNotEmpty)
-                            ? ClipRRect(
-                                borderRadius: BorderRadius.circular(50),
-                                child: Image.network(_user!.photoUrl!,
-                                    fit: BoxFit.cover),
-                              )
-                            : Icon(
-                                Icons.person_rounded,
-                                size: 60,
-                                color: theme.colorScheme.onPrimaryContainer,
-                              ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    _user?.displayName ?? l10n.unknown,
-                    style: theme.textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.bold,
-                      color: theme.textTheme.titleLarge?.color,
-                    ),
-                  ),
-                  if (_user?.status != null) ...[
-                    const SizedBox(height: 8),
-                    _buildStatusBadge(_user!.status),
-                  ],
-                  if (isMe) ...[
-                    const SizedBox(height: 24),
-                    ElevatedButton(
-                      onPressed: () => _auth.logout(),
-                      style: ElevatedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 32, vertical: 12),
-                        elevation: 0,
-                      ),
-                      child: Text(
-                        l10n.logout,
-                        style: const TextStyle(fontWeight: FontWeight.bold),
+                    const SizedBox(height: 16),
+                    Text(
+                      displayName.isNotEmpty ? displayName : l10n.unknown,
+                      style: theme.textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.bold,
+                        color: theme.textTheme.titleLarge?.color,
                       ),
                     ),
+                    if (isMe) ...[
+                      const SizedBox(height: 8),
+                      _buildStatusBadge(UserStatus.online),
+                    ] else if (_user?.status != null) ...[
+                      const SizedBox(height: 8),
+                      _buildStatusBadge(_user!.status),
+                    ],
+                    if (isMe) ...[
+                      const SizedBox(height: 24),
+                      ElevatedButton(
+                        onPressed: () => _auth.logout(),
+                        style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 32, vertical: 12),
+                          elevation: 0,
+                        ),
+                        child: Text(
+                          l10n.logout,
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ],
                   ],
-                ],
-              ),
+                );
+              }),
             ),
             const SizedBox(height: 32),
 
@@ -196,8 +252,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
               _buildLargeActionButton(
                 label: l10n.editProfile,
                 icon: Icons.edit_rounded,
-                onTap: () =>
-                    Get.toNamed('/profile_edit')?.then((_) => _loadUser()),
+                onTap: () async {
+                  await Get.toNamed('/profile_edit');
+                  if (mounted) {
+                    await _loadUser();
+                  }
+                },
               ),
               const SizedBox(height: 16),
               _buildLargeActionButton(

@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:io'; // Kept ONLY for FileImage on native usage, but conditional imports preferred.
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart'; // for kIsWeb if needed
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -9,6 +11,8 @@ import 'package:talkmate_ai/data/models/user_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_user_repository.dart';
 import 'package:talkmate_ai/data/services/storage_service.dart';
 import 'package:talkmate_ai/localization/app_localizations.dart';
+import 'package:talkmate_ai/utils/error_messages.dart';
+import 'package:talkmate_ai/widgets/common/app_avatar.dart';
 // Better practice: use CrossFileImage or just rely on kIsWeb check.
 // Since we are fixing cross-platform, we should avoid dart:io at top level if possible,
 // but FileImage requires dart:io File.
@@ -47,6 +51,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
         setState(() => _loading = false);
         return;
       }
+      unawaited(_auth.refreshOwnProfile());
       final u =
           await _userRepo.getById(uid).timeout(const Duration(seconds: 6));
       if (!mounted) return;
@@ -86,21 +91,30 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
 
   Future<void> _pickImage() async {
     try {
-      final picker = ImagePicker();
-      // ImagePicker supports Web, Android, iOS, Windows (if plugin used)
-      // If Windows plugin missing, file_picker fallback might be needed but image_picker usually covers it.
-      // If native Windows is not supported by image_picker, we use file_picker fallback logic here.
-
       XFile? xfile;
 
       if (!kIsWeb && (GetPlatform.isWindows || GetPlatform.isLinux)) {
-        // Fallback for desktop if image_picker doesn't support it yet (though it mostly does in recent versions).
-        // But sticking to standard ImagePicker first.
-        xfile =
-            await picker.pickImage(source: ImageSource.gallery, maxWidth: 1024);
-      } else {
-        xfile =
-            await picker.pickImage(source: ImageSource.gallery, maxWidth: 1024);
+        try {
+          final res = await FilePicker.platform.pickFiles(
+            type: FileType.image,
+            allowMultiple: false,
+          );
+          final filePath = res?.files.single.path;
+          if (filePath != null && filePath.isNotEmpty) {
+            xfile = XFile(filePath);
+          }
+        } catch (e) {
+          debugPrint('FilePicker fallback error on desktop: $e');
+        }
+      }
+
+      if (xfile == null) {
+        final picker = ImagePicker();
+        xfile = await picker.pickImage(
+          source: ImageSource.gallery,
+          maxWidth: 1024,
+          maxHeight: 1024,
+        );
       }
 
       if (xfile != null && mounted) {
@@ -124,14 +138,14 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
       String? photoUrl = _user?.photoUrl;
       if (_pickedImage != null) {
         try {
-          final path =
-              'users/$uid/profile_${DateTime.now().millisecondsSinceEpoch}.jpg';
+          final path = StorageService.generateProfileImagePath(uid);
           // Use XFile upload method
-          final (url, _) = await StorageService.instance.uploadFile(
+          await StorageService.instance.uploadFile(
             file: _pickedImage!,
             path: path,
           );
-          photoUrl = url;
+          // Store durable storage path reference (backward compatible with full URLs)
+          photoUrl = path;
         } catch (e) {
           Get.snackbar(
             l10n.alert,
@@ -141,36 +155,34 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
             colorText: Colors.white,
             duration: const Duration(seconds: 4),
           );
+          if (!mounted) return;
+          setState(() => _loading = false);
+          return; // Do not proceed to save stale or broken profile if upload failed
         }
       }
 
-      await _userRepo.updateProfile(
-        uid,
+      // Update profile via AuthController which calls IUserRepository and updates persistent auth state & chat caches
+      await _auth.updateProfile(
         displayName:
             _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
-        about: _aboutCtrl.text.trim(),
         photoUrl: photoUrl,
+        about: _aboutCtrl.text.trim(),
       );
-      // Also update FirebaseAuth profile and local AuthController cache
-      try {
-        await _auth.updateProfile(
-          displayName:
-              _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
-          photoUrl: photoUrl,
-          about: _aboutCtrl.text.trim(),
-        );
-      } catch (_) {}
+
       if (!mounted) return;
       Get.back();
       Get.snackbar(l10n.changesSavedSuccessfully, l10n.profileUpdated,
           snackPosition: SnackPosition.BOTTOM);
     } catch (e) {
       if (!mounted) return;
-      setState(() => _loading = false);
-      Get.snackbar(l10n.error, e.toString(),
+      Get.snackbar(l10n.error, ErrorMessages.getUserFriendlyMessage(e),
           snackPosition: SnackPosition.BOTTOM,
           backgroundColor: Colors.red,
           colorText: Colors.white);
+    } finally {
+      if (mounted) {
+        setState(() => _loading = false);
+      }
     }
   }
 
@@ -212,16 +224,36 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
   }
 
   Widget _buildAvatarSection(ThemeData theme, AppLocalizations l10n) {
-    ImageProvider? imageProvider;
+    Widget avatarWidget;
 
     if (_pickedImage != null) {
-      if (kIsWeb) {
-        imageProvider = NetworkImage(_pickedImage!.path);
-      } else {
-        imageProvider = FileImage(File(_pickedImage!.path));
-      }
-    } else if (_user?.photoUrl != null && _user!.photoUrl!.isNotEmpty) {
-      imageProvider = NetworkImage(_user!.photoUrl!);
+      avatarWidget = CircleAvatar(
+        radius: 60,
+        backgroundColor:
+            theme.colorScheme.primaryContainer.withValues(alpha: 0.5),
+        backgroundImage: kIsWeb
+            ? NetworkImage(_pickedImage!.path)
+            : FileImage(File(_pickedImage!.path)) as ImageProvider,
+      );
+    } else {
+      avatarWidget = Obx(() {
+        final displayPhoto =
+            _auth.userPhoto.isNotEmpty ? _auth.userPhoto : _user?.photoUrl;
+        final revision = _auth.avatarRevision;
+        return AppAvatar(
+          key: ValueKey(
+              'edit_profile_avatar_${_auth.userId}_${displayPhoto}_$revision'),
+          imageUrl: displayPhoto,
+          initials: _auth.userName.isNotEmpty
+              ? _auth.userName[0].toUpperCase()
+              : (_user?.displayName?.isNotEmpty == true
+                  ? _user!.displayName![0]
+                  : 'U'),
+          radius: 60,
+          imageVersion: revision.toString(),
+          defaultIcon: Icons.person_rounded,
+        );
+      });
     }
 
     return Column(
@@ -240,16 +272,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
                       Border.all(color: theme.colorScheme.primary, width: 2),
                 ),
                 padding: const EdgeInsets.all(4),
-                child: CircleAvatar(
-                  radius: 60,
-                  backgroundColor:
-                      theme.colorScheme.primaryContainer.withValues(alpha: 0.5),
-                  backgroundImage: imageProvider,
-                  child: imageProvider == null
-                      ? Icon(Icons.person_rounded,
-                          size: 80, color: theme.colorScheme.onPrimaryContainer)
-                      : null,
-                ),
+                child: avatarWidget,
               ),
               Container(
                 decoration: BoxDecoration(

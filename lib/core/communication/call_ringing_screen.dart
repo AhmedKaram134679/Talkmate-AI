@@ -80,70 +80,70 @@ class _CallRingingScreenState extends State<CallRingingScreen> {
     return Scaffold(
       backgroundColor: theme.scaffoldBackgroundColor,
       body: PopScope(
-            canPop: false,
-            onPopInvokedWithResult: (didPop, result) async {
-              if (didPop) return;
-              await _manager.terminateCall(securityContext: widget.callId);
-            },
-            child: Container(
-              width: double.infinity,
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    theme.colorScheme.primaryContainer.withValues(alpha: 0.8),
-                    theme.scaffoldBackgroundColor,
-                  ],
-                ),
-              ),
-              child: SafeArea(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Spacer(),
-                    StreamBuilder<AppUser?>(
-                      stream: _userRepo.watchById(widget.otherId),
-                      builder: (context, snapshot) {
-                        final user = snapshot.data;
-                        return Column(
-                          children: [
-                            Hero(
-                              tag: 'avatar_${widget.otherId}',
-                              child: UserDisplay.avatarCircle(
-                                user: user,
-                                userId: widget.otherId,
-                              ),
-                            ),
-                            const SizedBox(height: 24),
-                            Text(
-                              user?.displayName ??
-                                  UserDisplay.shortId(widget.otherId),
-                              style: theme.textTheme.headlineMedium?.copyWith(
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ],
-                        );
-                      },
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      widget.isIncoming ? l10n.incomingCall : l10n.outgoingCall,
-                      style: theme.textTheme.bodyLarge?.copyWith(
-                        color: theme.colorScheme.primary,
-                        letterSpacing: 1.2,
-                      ),
-                    ),
-                    const Spacer(),
-                    _buildActions(context, l10n),
-                    const SizedBox(height: 48),
-                  ],
-                ),
-              ),
+        canPop: false,
+        onPopInvokedWithResult: (didPop, result) async {
+          if (didPop) return;
+          await _manager.terminateCall(securityContext: widget.callId);
+        },
+        child: Container(
+          width: double.infinity,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                theme.colorScheme.primaryContainer.withValues(alpha: 0.8),
+                theme.scaffoldBackgroundColor,
+              ],
             ),
           ),
+          child: SafeArea(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Spacer(),
+                StreamBuilder<AppUser?>(
+                  stream: _userRepo.watchById(widget.otherId),
+                  builder: (context, snapshot) {
+                    final user = snapshot.data;
+                    return Column(
+                      children: [
+                        Hero(
+                          tag: 'avatar_${widget.otherId}',
+                          child: UserDisplay.avatarCircle(
+                            user: user,
+                            userId: widget.otherId,
+                          ),
+                        ),
+                        const SizedBox(height: 24),
+                        Text(
+                          user?.displayName ??
+                              UserDisplay.shortId(widget.otherId),
+                          style: theme.textTheme.headlineMedium?.copyWith(
+                            fontWeight: FontWeight.bold,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  widget.isIncoming ? l10n.incomingCall : l10n.outgoingCall,
+                  style: theme.textTheme.bodyLarge?.copyWith(
+                    color: theme.colorScheme.primary,
+                    letterSpacing: 1.2,
+                  ),
+                ),
+                const Spacer(),
+                _buildActions(context, l10n),
+                const SizedBox(height: 48),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
