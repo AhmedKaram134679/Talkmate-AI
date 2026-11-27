@@ -73,6 +73,11 @@ class MainActivity : FlutterActivity() {
                     intent?.removeExtra("callId")
                     result.success(true)
                 }
+                "getPendingCallAction" -> {
+                    val action = CallForegroundService.pendingCallAction
+                    CallForegroundService.pendingCallAction = null
+                    result.success(action)
+                }
                 "stopRingtone" -> {
                     // Legacy support
                     RingtoneController.stop()

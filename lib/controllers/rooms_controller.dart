@@ -5,6 +5,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:talkmate_ai/controllers/auth_controller.dart';
 import 'package:talkmate_ai/core/app_brain/assimilation/engine/group_call_session_controller.dart';
 import 'package:talkmate_ai/core/app_brain/assimilation/models/group_call_models.dart';
+import 'package:talkmate_ai/core/communication/realtime_subscription_coordinator.dart';
 import 'package:talkmate_ai/models/room_model.dart';
 
 class RoomsController extends GetxController {
@@ -21,28 +22,41 @@ class RoomsController extends GetxController {
   // Supabase
   final _supabase = Supabase.instance.client;
   StreamSubscription<AuthState>? _authSub;
+  Timer? _refreshDebounce;
+  final RealtimeSubscriptionCoordinator _roomsChannelCoordinator =
+      RealtimeSubscriptionCoordinator(
+    ownerName: 'rooms',
+    maxRetries: 4,
+    baseBackoff: const Duration(seconds: 3),
+    maxBackoff: const Duration(seconds: 30),
+    rateLimitMinBackoff: const Duration(seconds: 5),
+  );
 
   @override
   void onInit() {
     super.onInit();
     _fetchRooms();
-    _subscribeToRooms();
+    unawaited(_subscribeToRooms());
 
     // Sync current room ID with group session controller
     ever(_groupSession.activeRoomId.obs, (String? roomId) {
       currentRoomId.value = roomId ?? '';
     });
 
-    // Handle token refreshes
-    // [Stage R]: Debounced re-subscription
-    Timer? refreshDebounce;
+    // Handle token refreshes — only recreate if channel is not healthy.
     _authSub = _supabase.auth.onAuthStateChange.listen((data) {
       if (data.event == AuthChangeEvent.tokenRefreshed) {
-        refreshDebounce?.cancel();
-        refreshDebounce = Timer(const Duration(seconds: 3), () {
+        _refreshDebounce?.cancel();
+        _refreshDebounce = Timer(const Duration(seconds: 3), () {
+          if (isClosed) return;
+          if (_roomsChannelCoordinator.isSubscribed) {
+            debugPrint(
+                '🏢 Rooms: Token refreshed; channel already healthy, skipping duplicate join.');
+            return;
+          }
           debugPrint(
-              '🏢 Rooms: Token refreshed, re-subscribing (Debounced)...');
-          _subscribeToRooms();
+              '🏢 Rooms: Token refreshed, recovering subscription (Debounced)...');
+          unawaited(_subscribeToRooms());
         });
       }
     }, onError: (e) {
@@ -52,7 +66,10 @@ class RoomsController extends GetxController {
 
   @override
   void onClose() {
+    _refreshDebounce?.cancel();
+    _refreshDebounce = null;
     _authSub?.cancel();
+    unawaited(_roomsChannelCoordinator.dispose());
     super.onClose();
   }
 
@@ -76,11 +93,12 @@ class RoomsController extends GetxController {
     }
   }
 
-  void _subscribeToRooms() {
-    debugPrint('🏢 Rooms: Initializing realtime subscription...');
-    _supabase
-        .channel('public:rooms')
-        .onPostgresChanges(
+  Future<void> _subscribeToRooms() async {
+    if (isClosed) return;
+    await _roomsChannelCoordinator.ensureSubscribed(
+      channelKey: 'public:rooms',
+      createChannel: () {
+        final channel = _supabase.channel('public:rooms').onPostgresChanges(
           event: PostgresChangeEvent.all,
           schema: 'public',
           table: 'rooms',
@@ -97,7 +115,6 @@ class RoomsController extends GetxController {
               final updatedRoom = _mapRoomFromData(payload.newRecord);
               final index = rooms.indexWhere((r) => r.id == updatedRoom.id);
               if (index != -1) {
-                // Update specific fields or replace model to ensure UI refreshes correctly
                 rooms[index] = updatedRoom;
                 debugPrint(
                     '🏢 Rooms: Updated room ${updatedRoom.name} count: ${updatedRoom.participantCount}');
@@ -107,13 +124,25 @@ class RoomsController extends GetxController {
               rooms.removeWhere((r) => r.id == deletedId);
             }
           },
-        )
-        .subscribe((status, [error]) {
-      debugPrint('🏢 Rooms: Subscription status changed to $status');
-      if (error != null) {
-        debugPrint('🏢 Rooms: Subscription error: $error');
-      }
-    });
+        );
+        return SupabaseRealtimeChannelHandle(
+          channel: channel,
+          channelIdentity: 'public:rooms',
+        );
+      },
+      removeChannel: (handle) async {
+        if (handle is SupabaseRealtimeChannelHandle) {
+          await _supabase.removeChannel(handle.channel);
+        }
+      },
+      onFailed: (status, error) {
+        debugPrint('🏢 Rooms: Subscription status changed to $status');
+        if (error != null) {
+          debugPrint('🏢 Rooms: Subscription error: $error');
+        }
+      },
+      shouldRetry: () => !isClosed,
+    );
   }
 
   RoomModel _mapRoomFromData(Map<String, dynamic> row) {

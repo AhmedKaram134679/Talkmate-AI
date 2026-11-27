@@ -58,7 +58,9 @@ class AuthController extends GetxController with WidgetsBindingObserver {
   String get userId => _userId.value;
   RxString get userIdRx => _userId;
   String get userName => _userName.value;
+  RxString get userNameRx => _userName;
   String get userEmail => _userEmail.value;
+  RxString get userEmailRx => _userEmail;
   String get userPhoto => _userPhoto.value;
   RxString get userPhotoRx => _userPhoto;
   int get avatarRevision => _avatarRevision.value;

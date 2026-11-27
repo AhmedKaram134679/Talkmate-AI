@@ -3,8 +3,132 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc;
 import 'package:get/get.dart';
+import 'package:talkmate_ai/core/communication/ice_diagnostics_collector.dart';
+import 'package:talkmate_ai/core/utils/call_diag_logger.dart';
 
 /// [Stage R30]: Strict WebRTC Lifecycle States
+/// [PHASE 03.26A] Result of evaluating whether TURN relay-only ICE recovery is safe.
+class IceTransportPolicyDecision {
+  final String policy; // 'relay' or 'all'
+  final bool hasValidTurn;
+  final int validTurnUrlCount;
+  final String reason;
+
+  const IceTransportPolicyDecision({
+    required this.policy,
+    required this.hasValidTurn,
+    required this.validTurnUrlCount,
+    required this.reason,
+  });
+}
+
+/// [PHASE 03.26A] Evaluates ICE server configurations to prevent forcing
+/// `iceTransportPolicy='relay'` when no valid TURN server is available.
+class IceTransportPolicySelector {
+  IceTransportPolicySelector._();
+
+  static bool isValidTurnUrl(Object? raw) {
+    if (raw == null) return false;
+    final trimmed = raw.toString().trim();
+    if (trimmed.isEmpty || trimmed.contains(' ')) return false;
+    final lower = trimmed.toLowerCase();
+    String rest;
+    if (lower.startsWith('turns:')) {
+      rest = trimmed.substring(6);
+    } else if (lower.startsWith('turn:')) {
+      rest = trimmed.substring(5);
+    } else {
+      return false;
+    }
+    if (rest.startsWith('//')) {
+      rest = rest.substring(2);
+    }
+    final queryIdx = rest.indexOf('?');
+    final hostPort = (queryIdx >= 0 ? rest.substring(0, queryIdx) : rest).trim();
+    if (hostPort.isEmpty) return false;
+    if (hostPort.startsWith('[')) {
+      final closeIdx = hostPort.indexOf(']');
+      return closeIdx > 1;
+    }
+    final colonIdx = hostPort.indexOf(':');
+    final host = (colonIdx >= 0 ? hostPort.substring(0, colonIdx) : hostPort).trim();
+    return host.isNotEmpty;
+  }
+
+  static int countValidTurnUrls(List<Map<String, dynamic>>? iceServers) {
+    if (iceServers == null || iceServers.isEmpty) return 0;
+    var count = 0;
+    for (final server in iceServers) {
+      final urls = server['urls'];
+      if (urls is String) {
+        if (isValidTurnUrl(urls)) count++;
+      } else if (urls is Iterable) {
+        for (final entry in urls) {
+          if (isValidTurnUrl(entry)) count++;
+        }
+      }
+      final singleUrl = server['url'];
+      if (singleUrl is String && isValidTurnUrl(singleUrl)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  static IceTransportPolicyDecision selectRecoveryPolicy(
+    List<Map<String, dynamic>>? iceServers, {
+    bool fetchFailed = false,
+  }) {
+    if (fetchFailed) {
+      return const IceTransportPolicyDecision(
+        policy: 'all',
+        hasValidTurn: false,
+        validTurnUrlCount: 0,
+        reason: 'turn_fetch_failed',
+      );
+    }
+    if (iceServers == null || iceServers.isEmpty) {
+      return const IceTransportPolicyDecision(
+        policy: 'all',
+        hasValidTurn: false,
+        validTurnUrlCount: 0,
+        reason: 'empty_ice_servers',
+      );
+    }
+    final validTurnCount = countValidTurnUrls(iceServers);
+    if (validTurnCount > 0) {
+      return IceTransportPolicyDecision(
+        policy: 'relay',
+        hasValidTurn: true,
+        validTurnUrlCount: validTurnCount,
+        reason: 'valid_turn_available',
+      );
+    }
+    return const IceTransportPolicyDecision(
+      policy: 'all',
+      hasValidTurn: false,
+      validTurnUrlCount: 0,
+      reason: 'no_valid_turn_servers',
+    );
+  }
+}
+
+/// [PHASE 03.26A / 03.26A.4] Generation-, call-, and negotiation-scoped ICE
+/// connectivity watchdog entry.
+class _IceWatchdogEntry {
+  final String callId;
+  final int peerGeneration;
+  final String? negotiationId;
+  final Timer timer;
+
+  const _IceWatchdogEntry({
+    required this.callId,
+    required this.peerGeneration,
+    this.negotiationId,
+    required this.timer,
+  });
+}
+
 enum CallState {
   idle,
   initializing,
@@ -16,15 +140,50 @@ enum CallState {
   closed
 }
 
+/// [PHASE 03.29]: Truthful outcome of attempting to deliver a remote ICE
+/// candidate to a [SovereignPeer]'s native `RTCPeerConnection`.
+enum IceCandidateDeliveryStatus {
+  /// Native `pc.addCandidate()` completed successfully.
+  applied,
+
+  /// Candidate was accepted into an internal queue and has NOT yet reached
+  /// the native `RTCPeerConnection`.
+  queued,
+
+  /// Candidate was rejected by lifecycle or validation guards (disposed,
+  /// closed, stale generation, or empty candidate).
+  rejected,
+
+  /// Native `pc.addCandidate()` was attempted and threw an error.
+  failed,
+}
+
+class _QueuedPeerCandidate {
+  final webrtc.RTCIceCandidate candidate;
+  final String? callId;
+  final String transport;
+  final String fingerprint;
+
+  const _QueuedPeerCandidate({
+    required this.candidate,
+    required this.callId,
+    required this.transport,
+    required this.fingerprint,
+  });
+}
+
 /// [Stage R30]: Persistent Peer Container for State Hardening
 class SovereignPeer {
   final webrtc.RTCPeerConnection pc;
   final String userId;
+  final int peerGeneration;
   bool hasLocalSdp = false;
   bool hasRemoteSdp = false;
   bool negotiationLock = false;
   bool isInitializing = false;
-  final List<webrtc.RTCIceCandidate> iceQueue = [];
+  final List<_QueuedPeerCandidate> _queuedCandidates = [];
+  bool _isDrainingIceQueue = false;
+  Future<void> _nativeAddTail = Future<void>.value();
   final Set<String> processedTrackIds = {};
   CallState state = CallState.idle;
   bool isDisposed = false;
@@ -33,12 +192,52 @@ class SovereignPeer {
   bool hasAnswered = false; // [Idempotency] Zero duplicate writes
   bool isIceEmissionStopped = false; // [Governance] Controlled emission
 
+  /// [PHASE 03.29]: Optional guard verifying this peer is still the active
+  /// generation in [WebRTCConnectionManager]. Prevents stale callbacks from
+  /// unlocking or draining candidates into a replaced PeerConnection.
+  bool Function()? isCurrentGenerationGuard;
+
+  /// [PHASE 03.29]: Invoked when a queued candidate finishes its actual native
+  /// `pc.addCandidate()` attempt (either [IceCandidateDeliveryStatus.applied]
+  /// or [IceCandidateDeliveryStatus.failed]).
+  void Function(
+    SovereignPeer peer,
+    webrtc.RTCIceCandidate candidate,
+    IceCandidateDeliveryStatus status, {
+    String? callId,
+    String transport,
+    Object? error,
+  })? onCandidateNativeOutcome;
+
+  /// [PHASE 03.29]: Optional diagnostic log sink (defaults to [CallDiagLogger.log]).
+  void Function(String line)? diagLog;
+
+  /// Read-only view of candidates currently queued inside this peer awaiting
+  /// SDP readiness / negotiation unlock before native `addCandidate()`.
+  List<webrtc.RTCIceCandidate> get iceQueue =>
+      List<webrtc.RTCIceCandidate>.unmodifiable(
+        _queuedCandidates.map((e) => e.candidate),
+      );
+
   // [R34] Perfect Negotiation State
   bool makingOffer = false;
   bool isSettingRemoteAnswerPending = false;
   // Note: isPolite is managed by CommunicationController but used here for logic
 
-  SovereignPeer(this.pc, this.userId);
+  static int _globalPeerCounter = 0;
+  SovereignPeer(this.pc, this.userId, [int? generation])
+      : peerGeneration = generation ?? ++_globalPeerCounter;
+
+  void _emitDiag(String line) {
+    (diagLog ?? CallDiagLogger.log)(line);
+  }
+
+  bool _isCurrentGeneration() {
+    if (isDisposed) return false;
+    final guard = isCurrentGenerationGuard;
+    if (guard != null && !guard()) return false;
+    return true;
+  }
 
   void transition(CallState newState) {
     debugPrint(
@@ -58,6 +257,11 @@ class SovereignPeer {
     if (isDisposed) {
       debugPrint(
           '🚫 [R30] Event Ignored - Disposed State ($userId: $callName)');
+      return false;
+    }
+    if (isCurrentGenerationGuard != null && !isCurrentGenerationGuard!()) {
+      debugPrint(
+          '🚫 [PHASE 03.29] Event Ignored - Stale Peer Generation ($userId gen=$peerGeneration: $callName)');
       return false;
     }
     // Unified check for disposed or closed state
@@ -81,22 +285,46 @@ class SovereignPeer {
     transition(CallState.negotiating);
 
     try {
-      return await pc.createOffer(constraints ?? {});
-    } finally {
-      // Lock remains until setLocal + setRemote are stable
+      final offer = await pc.createOffer(constraints ?? {});
+      final sdp = offer.sdp;
+      if (sdp == null || sdp.trim().isEmpty) {
+        throw Exception('createOffer produced null or empty SDP');
+      }
+      return offer;
+    } catch (e) {
+      negotiationLock = false;
+      rethrow;
     }
   }
 
   Future<void> setLocalDescription(
       webrtc.RTCSessionDescription description) async {
     if (!_pcGuard('setLocalDescription')) return;
+    final sdp = description.sdp;
+    final type = description.type;
+    if (type == null || type.trim().isEmpty) {
+      debugPrint(
+          '❌ [SDP_GUARD] setLocalDescription rejected: type is null/empty');
+      return;
+    }
+    // Note: 'rollback' in WebRTC specification may have null SDP in standard W3C,
+    // but in flutter_webrtc on Android native JNI, passing null SDP causes a fatal
+    // NullPointerException in org.webrtc.JniHelper.getStringBytes.
+    if (sdp == null || sdp.trim().isEmpty) {
+      debugPrint(
+          '❌ [SDP_GUARD] setLocalDescription rejected: description.sdp is null/empty (type=$type)');
+      return;
+    }
+
     await pc.setLocalDescription(description);
     hasLocalSdp = true;
 
-    // [R30] Unlock after Answer if state is now stable and we have both descriptions
+    // [R30] Immediate optimization when signalingState updates synchronously
+    // (e.g., Android). On Windows where signalingState transitions to Stable
+    // asynchronously, notifySignalingStateChanged() performs the unlock.
     if (pc.signalingState == webrtc.RTCSignalingState.RTCSignalingStateStable &&
         hasRemoteSdp) {
-      _unlockNegotiation();
+      _unlockNegotiation(trigger: 'setLocalDescription');
     }
   }
 
@@ -107,18 +335,65 @@ class SovereignPeer {
       debugPrint('🛡️ [R30] Signaling FROZEN - Remote SDP Ignored ($userId)');
       return;
     }
+    final sdp = description.sdp;
+    final type = description.type;
+    if (type == null ||
+        type.trim().isEmpty ||
+        sdp == null ||
+        sdp.trim().isEmpty) {
+      debugPrint(
+          '❌ [SDP_GUARD] setRemoteDescription rejected: type or sdp is null/empty');
+      return;
+    }
     await pc.setRemoteDescription(description);
     hasRemoteSdp = true;
 
-    // If state is now stable and we have local sdp, unlock
+    // Immediate optimization when signalingState updates synchronously;
+    // asynchronous Stable transitions are handled by notifySignalingStateChanged().
     if (pc.signalingState == webrtc.RTCSignalingState.RTCSignalingStateStable &&
         hasLocalSdp) {
-      _unlockNegotiation();
+      _unlockNegotiation(trigger: 'setRemoteDescription');
     }
   }
 
   bool get isStable =>
       pc.signalingState == webrtc.RTCSignalingState.RTCSignalingStateStable;
+
+  /// [PHASE 03.29]: Signaling-state-driven unlock hook invoked from native
+  /// `pc.onSignalingState`. Handles platforms (such as Windows `flutter_webrtc`)
+  /// where `pc.signalingState` transitions to `Stable` asynchronously after
+  /// `setLocalDescription()` / `setRemoteDescription()` resolves.
+  void notifySignalingStateChanged(webrtc.RTCSignalingState newState) {
+    if (isDisposed ||
+        newState == webrtc.RTCSignalingState.RTCSignalingStateClosed) {
+      return;
+    }
+    if (!_isCurrentGeneration()) {
+      return;
+    }
+    if (newState == webrtc.RTCSignalingState.RTCSignalingStateStable) {
+      onSignalingStateStable();
+    }
+  }
+
+  /// [PHASE 03.29]: Idempotently unlocks negotiation and drains queued ICE
+  /// candidates once this peer reaches `RTCSignalingStateStable` with both SDPs.
+  void onSignalingStateStable() {
+    if (!_isCurrentGeneration()) return;
+    if (pc.signalingState == webrtc.RTCSignalingState.RTCSignalingStateClosed) {
+      return;
+    }
+    if (!hasLocalSdp || !hasRemoteSdp) return;
+
+    if (negotiationLock) {
+      _unlockNegotiation(
+        trigger: 'onSignalingStateStable',
+        confirmedStable: true,
+      );
+    } else if (_queuedCandidates.isNotEmpty) {
+      unawaited(_drainIceQueue(confirmedStable: true));
+    }
+  }
 
   /// [R30] Native Guarded createAnswer
   Future<webrtc.RTCSessionDescription> createAnswer(
@@ -130,64 +405,197 @@ class SovereignPeer {
     transition(CallState.answering);
 
     try {
-      return await pc.createAnswer(constraints ?? {});
+      final answer = await pc.createAnswer(constraints ?? {});
+      final sdp = answer.sdp;
+      if (sdp == null || sdp.trim().isEmpty) {
+        throw Exception('createAnswer produced null or empty SDP');
+      }
+      return answer;
     } catch (e) {
-      _unlockNegotiation();
+      negotiationLock = false;
       rethrow;
     }
   }
 
-  void _unlockNegotiation() {
+  void _unlockNegotiation({
+    String trigger = 'unknown',
+    bool confirmedStable = false,
+  }) {
+    if (!_isCurrentGeneration()) return;
     if (!negotiationLock) return;
-    if (pc.signalingState != webrtc.RTCSignalingState.RTCSignalingStateStable) {
+    if (!confirmedStable &&
+        pc.signalingState != webrtc.RTCSignalingState.RTCSignalingStateStable) {
       debugPrint('⚠️ [R30] Unlock Deferred - PC Not Stable ($userId)');
       return;
     }
-
-    debugPrint('🔓 [R30] Negotiation Unlocked ($userId)');
-    negotiationLock = false;
-    transition(CallState.connected);
-    _drainIceQueue();
-  }
-
-  /// [R30] ICE Staging Queue (Enterprise Guard Area 1)
-  Future<void> addCandidate(webrtc.RTCIceCandidate candidate) async {
-    if (!_pcGuard('addCandidate')) return;
-
-    // [Area 1]: Strict Gating - Require BOTH remote and local description completion
-    // This prevents silent ICE breakage on Windows which occurs if candidates
-    // arrive before the PC has a full context of the session (both SDPs).
-    if (!hasRemoteSdp || !hasLocalSdp || negotiationLock) {
+    if (!hasLocalSdp || !hasRemoteSdp) {
       debugPrint(
-          '📦 [R30] ICE Candidate Buffered ($userId) (Local: $hasLocalSdp, Remote: $hasRemoteSdp, Locked: $negotiationLock)');
-      iceQueue.add(candidate);
+          '⚠️ [R30] Unlock Deferred - Incomplete SDPs ($userId: Local=$hasLocalSdp, Remote=$hasRemoteSdp)');
       return;
     }
 
+    debugPrint('🔓 [R30] Negotiation Unlocked ($userId, trigger=$trigger)');
+    negotiationLock = false;
+    transition(CallState.connected);
+    _emitDiag(
+        '[CALL_DIAG] PEER_NEGOTIATION_UNLOCKED: peer=$userId, gen=$peerGeneration, trigger=$trigger, queuedCandidates=${_queuedCandidates.length}');
+    unawaited(_drainIceQueue(confirmedStable: confirmedStable));
+  }
+
+  /// Serializes native `pc.addCandidate()` calls on this PeerConnection so
+  /// direct and drained candidates preserve strict ordering without races.
+  Future<T> _runSerializedNativeAdd<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _nativeAddTail = _nativeAddTail.then((_) async {
+      try {
+        final result = await action();
+        completer.complete(result);
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  /// [R30 / PHASE 03.29] Truthful ICE Candidate Delivery & Staging Queue.
+  ///
+  /// Returns:
+  /// - [IceCandidateDeliveryStatus.applied] ONLY after native `pc.addCandidate()`
+  ///   completes successfully.
+  /// - [IceCandidateDeliveryStatus.queued] when accepted into `iceQueue` to
+  ///   await SDP readiness, negotiation unlock, or active queue drain.
+  /// - [IceCandidateDeliveryStatus.rejected] when blocked by lifecycle/validation
+  ///   guards (disposed, closed, stale generation, empty candidate).
+  /// - [IceCandidateDeliveryStatus.failed] when native `pc.addCandidate()` throws.
+  Future<IceCandidateDeliveryStatus> addCandidate(
+    webrtc.RTCIceCandidate candidate, {
+    String? callId,
+    String transport = 'unknown',
+  }) async {
+    if (!_pcGuard('addCandidate')) return IceCandidateDeliveryStatus.rejected;
+    final raw = candidate.candidate ?? '';
+    if (raw.trim().isEmpty) return IceCandidateDeliveryStatus.rejected;
+
+    final fp = '${candidate.sdpMid}_${candidate.sdpMLineIndex}_${raw.hashCode}';
+    final isReadyForNative = hasRemoteSdp &&
+        hasLocalSdp &&
+        !negotiationLock &&
+        pc.signalingState == webrtc.RTCSignalingState.RTCSignalingStateStable;
+
+    // [Area 1 / PHASE 03.29]: Strict Gating — Require BOTH remote and local
+    // descriptions, unlocked negotiation, and Stable signaling state.
+    // Also enqueue if a queue drain is already in progress to preserve FIFO order.
+    if (!isReadyForNative ||
+        _isDrainingIceQueue ||
+        _queuedCandidates.isNotEmpty) {
+      final alreadyQueued = _queuedCandidates.any((e) => e.fingerprint == fp);
+      if (!alreadyQueued) {
+        _queuedCandidates.add(_QueuedPeerCandidate(
+          candidate: candidate,
+          callId: callId,
+          transport: transport,
+          fingerprint: fp,
+        ));
+      }
+      debugPrint(
+          '📦 [R30] ICE Candidate Queued ($userId) (Local: $hasLocalSdp, Remote: $hasRemoteSdp, Locked: $negotiationLock, State: ${pc.signalingState}, QueueLen: ${_queuedCandidates.length})');
+      if (isReadyForNative && !_isDrainingIceQueue) {
+        unawaited(_drainIceQueue());
+      }
+      return IceCandidateDeliveryStatus.queued;
+    }
+
     try {
-      await pc.addCandidate(candidate);
+      final outcome = await _runSerializedNativeAdd<IceCandidateDeliveryStatus>(
+        () async {
+          if (!_pcGuard('addCandidate_native')) {
+            return IceCandidateDeliveryStatus.rejected;
+          }
+          await pc.addCandidate(candidate);
+          if (!_isCurrentGeneration()) {
+            return IceCandidateDeliveryStatus.rejected;
+          }
+          return IceCandidateDeliveryStatus.applied;
+        },
+      );
+      return outcome;
     } catch (e) {
-      debugPrint('⚠️ [R30] ICE Add Failed (Safe Skip): $e');
+      debugPrint('⚠️ [R30] ICE Native Add Failed: $e');
+      return IceCandidateDeliveryStatus.failed;
     }
   }
 
-  Future<void> _drainIceQueue() async {
-    if (isDisposed || iceQueue.isEmpty) return;
+  /// [PHASE 03.29]: Drains queued candidates into the native PeerConnection in
+  /// FIFO order once SDP readiness and negotiation unlock conditions are met.
+  Future<void> drainIceQueue({bool confirmedStable = false}) =>
+      _drainIceQueue(confirmedStable: confirmedStable);
+
+  Future<void> _drainIceQueue({bool confirmedStable = false}) async {
+    if (_isDrainingIceQueue) return;
+    if (!_isCurrentGeneration() || _queuedCandidates.isEmpty) return;
 
     // Safety double-check for drain
-    if (!hasLocalSdp || !hasRemoteSdp) return;
+    if (!hasLocalSdp || !hasRemoteSdp || negotiationLock) return;
+    if (!confirmedStable &&
+        pc.signalingState != webrtc.RTCSignalingState.RTCSignalingStateStable) {
+      return;
+    }
 
-    debugPrint(
-        '🚰 [R30] ICE Queue Drained ($userId: ${iceQueue.length} items)');
-    final candidates = List<webrtc.RTCIceCandidate>.from(iceQueue);
-    iceQueue.clear();
+    _isDrainingIceQueue = true;
+    try {
+      debugPrint(
+          '🚰 [R30] ICE Queue Drain Started ($userId: ${_queuedCandidates.length} items)');
+      while (_queuedCandidates.isNotEmpty) {
+        if (!_isCurrentGeneration() ||
+            pc.signalingState ==
+                webrtc.RTCSignalingState.RTCSignalingStateClosed) {
+          _queuedCandidates.clear();
+          break;
+        }
+        if (negotiationLock || !hasLocalSdp || !hasRemoteSdp) {
+          // A new negotiation (e.g., ICE restart) locked the peer mid-drain;
+          // keep remaining candidates queued until the next Stable transition.
+          break;
+        }
 
-    for (var c in candidates) {
-      try {
-        await pc.addCandidate(c);
-      } catch (e) {
-        debugPrint('⚠️ [R30] ICE Drain Error (Skipping): $e');
+        final item = _queuedCandidates.removeAt(0);
+        try {
+          final delivered = await _runSerializedNativeAdd<bool>(() async {
+            if (!_isCurrentGeneration() ||
+                pc.signalingState ==
+                    webrtc.RTCSignalingState.RTCSignalingStateClosed) {
+              return false;
+            }
+            await pc.addCandidate(item.candidate);
+            return _isCurrentGeneration();
+          });
+
+          if (!delivered) {
+            _queuedCandidates.clear();
+            break;
+          }
+
+          onCandidateNativeOutcome?.call(
+            this,
+            item.candidate,
+            IceCandidateDeliveryStatus.applied,
+            callId: item.callId,
+            transport: item.transport,
+          );
+        } catch (e) {
+          debugPrint('⚠️ [R30] ICE Drain Native Error (Continuing): $e');
+          onCandidateNativeOutcome?.call(
+            this,
+            item.candidate,
+            IceCandidateDeliveryStatus.failed,
+            callId: item.callId,
+            transport: item.transport,
+            error: e,
+          );
+        }
       }
+    } finally {
+      _isDrainingIceQueue = false;
     }
   }
 
@@ -198,7 +606,7 @@ class SovereignPeer {
     isDisposed = true;
     state = CallState.disposing;
 
-    iceQueue.clear();
+    _queuedCandidates.clear();
     try {
       await pc.close();
       await pc.dispose();
@@ -465,7 +873,7 @@ class WebRTCConnectionManager {
   bool _isDisposing = false; // Guard for atomic disposal
 
   // [Stage R23]: ICE Watchdog Management
-  final Map<String, Timer?> _iceWatchdogs = {};
+  final Map<String, _IceWatchdogEntry> _iceWatchdogs = {};
   static const Duration _iceWatchdogTimeout = Duration(seconds: 8);
 
   /// [Area 3]: ICE Failure Watchdog
@@ -512,11 +920,45 @@ class WebRTCConnectionManager {
     'sdpSemantics': 'unified-plan', // Ensure modern WebRTC behavior
   };
 
-  /// Forces the ICE transport policy (e.g., 'relay' for critical tests)
+  /// [PHASE 03.26A] Sets ICE transport policy and applies it to active peers.
   void setIceTransportPolicy(String policy) {
-    _iceConfig['iceTransportPolicy'] = policy;
-    addLog('🧊 ICE: Policy shifted to $policy');
+    final normalized = (policy == 'relay') ? 'relay' : 'all';
+    _iceConfig['iceTransportPolicy'] = normalized;
+    addLog('🧊 ICE: Policy shifted to $normalized');
+    for (final peer in _peers.values) {
+      if (!peer.isDisposed) {
+        unawaited(peer.pc.setConfiguration(_iceConfig).catchError((_) {}));
+      }
+    }
   }
+
+  /// [PHASE 03.26A] Atomically updates ICE servers and transport policy on config & active peers.
+  Future<void> applyIceConfiguration({
+    required List<Map<String, dynamic>> servers,
+    required String policy,
+  }) async {
+    final normalized = (policy == 'relay') ? 'relay' : 'all';
+    _iceConfig['iceServers'] = servers;
+    _iceConfig['iceTransportPolicy'] = normalized;
+    addLog(
+        '🧊 [Area 1] ICE Config updated (servers=${servers.length}, policy=$normalized)');
+
+    for (final peer in _peers.values) {
+      if (!peer.isDisposed) {
+        try {
+          await peer.pc.setConfiguration(_iceConfig);
+          addLog(
+              '✅ [Area 1] Applied ICE config (policy=$normalized) to peer: ${peer.userId}');
+        } catch (e) {
+          addLog(
+              '⚠️ [Area 1] Failed to apply ICE config to peer ${peer.userId}: $e');
+        }
+      }
+    }
+  }
+
+  String get currentIceTransportPolicy =>
+      (_iceConfig['iceTransportPolicy']?.toString() ?? 'all');
 
   /// [Carrier-Grade] Area 1: Dynamic Update for ICE Servers (TURN Refresh)
   Future<void> setIceServers(List<Map<String, dynamic>> servers) async {
@@ -544,7 +986,9 @@ class WebRTCConnectionManager {
     required Function(webrtc.MediaStream stream) onStreamAdded,
     required Function(webrtc.RTCIceCandidate candidate) onIceCandidate,
     Function(webrtc.RTCIceConnectionState state)? onIceStateChanged,
+    Function(webrtc.RTCSignalingState state)? onSignalingStateChanged,
     bool isVideo = false,
+    bool isInitiator = true,
   }) async {
     // [R30] Re-entrancy Protection
     if (_peers[remoteUserId]?.isInitializing == true) {
@@ -562,13 +1006,20 @@ class WebRTCConnectionManager {
     peer.transition(CallState.initializing);
     _peers[remoteUserId] = peer;
 
-    // [R30] Single Authority for Audio/Video Setup (Windows Hardening)
-    if (GetPlatform.isWindows && localStream != null) {
+    // [PHASE 03.20]: Only pre-add local transceivers on the Initiator (Caller).
+    // On the Callee (isInitiator == false), pre-adding a transceiver before
+    // setRemoteDescription(offer) creates a duplicate audio sender (audioSenders=2);
+    // the callee binds its local audio track onto the negotiated remote transceiver
+    // via ensureLocalAudioBoundForAnswer() instead.
+    if (isInitiator && GetPlatform.isWindows && localStream != null) {
       addLog(
           '🔒 [R30] Media Authority Locked ($remoteUserId) (isVideo: $isVideo)');
 
       // [R30/R33] Unified Media Authority (Single m-line Enforcement)
       for (var track in localStream!.getTracks()) {
+        if (track.kind == 'audio') {
+          track.enabled = !_isAudioMuted;
+        }
         try {
           await peer.pc.addTransceiver(
             track: track,
@@ -583,12 +1034,12 @@ class WebRTCConnectionManager {
           addLog('⚠️ [R33] Track Bind Error: $e');
         }
       }
-    } else if (!GetPlatform.isWindows && localStream != null) {
+    } else if (isInitiator && !GetPlatform.isWindows && localStream != null) {
       // [REPAIR P1]: Android/non-Windows path now uses SendRecv (was SendOnly).
-      // SendOnly made Android declare sendonly m-lines, so the peer answered
-      // recvonly and the reverse media direction was never negotiated, causing
-      // one-way audio/video on Android<->Android and Android<->Windows.
       for (var track in localStream!.getTracks()) {
+        if (track.kind == 'audio') {
+          track.enabled = !_isAudioMuted;
+        }
         await peer.addTransceiver(
           track: track,
           init: webrtc.RTCRtpTransceiverInit(
@@ -682,6 +1133,12 @@ class WebRTCConnectionManager {
       }
     };
 
+    _attachPeerLifecycleHooks(
+      remoteUserId,
+      peer,
+      onSignalingStateChanged: onSignalingStateChanged,
+    );
+
     pc.onIceConnectionState = (state) {
       debugPrint('🧊 WebRTC: Peer $remoteUserId ICE state: $state');
       _handleIceStateChange(remoteUserId, state);
@@ -689,9 +1146,9 @@ class WebRTCConnectionManager {
     };
 
     peer.onIceCandidate = (candidate) {
-      // [Stage R23]: Proactive Watchdog Trigger: If we are generating local candidates,
-      // the connection SHOULD move to connected soon.
-      _startIceWatchdog(remoteUserId, 'Local Candidate Generated');
+      // [PHASE 03.26A]: Do NOT start the 8s ICE connectivity watchdog on local candidate
+      // generation (which fires during outgoing ringing before Answer is applied).
+      // Watchdog is armed explicitly after SDP negotiation milestones are applied.
 
       // [R31][ICE_FORENSICS] Candidate Type Detection
       if (candidate != null) {
@@ -739,38 +1196,121 @@ class WebRTCConnectionManager {
   /// [Carrier-Grade]: Access to the persistent container for watchdogs and drift monitoring
   SovereignPeer? getSovereignPeer(String userId) => _peers[userId];
 
-  /// [Stage R23]: ICE Watchdog Logic
-  void _startIceWatchdog(String userId, String reason) {
-    if (_iceWatchdogs[userId] != null) return; // Already running
+  /// [PHASE 03.26A / 03.26A.4]: Generation-, call-, and negotiation-scoped ICE
+  /// connectivity watchdog (8s).
+  /// Armed only after SDP negotiation milestones (Answer applied / Answer published).
+  void startIceConnectivityWatchdog(
+    String userId, {
+    required String callId,
+    required int peerGeneration,
+    required String reason,
+    String? negotiationId,
+    String? Function()? getCurrentNegotiationId,
+  }) {
+    if (callId.isEmpty || peerGeneration <= 0) return;
+    final peer = _peers[userId];
+    if (peer == null || peer.isDisposed || peer.peerGeneration != peerGeneration) {
+      return;
+    }
+    if (negotiationId != null &&
+        negotiationId.isNotEmpty &&
+        getCurrentNegotiationId != null &&
+        getCurrentNegotiationId() != negotiationId) {
+      CallDiagLogger.log(
+          '[CALL_DIAG] ICE_WATCHDOG_ARM_IGNORED_STALE_NEGOTIATION: callId=$callId, peer=$userId, gen=$peerGeneration, expectedCid=$negotiationId, currentCid=${getCurrentNegotiationId() ?? 'none'}');
+      return;
+    }
+    final state = peer.iceConnectionState;
+    if (state == webrtc.RTCIceConnectionState.RTCIceConnectionStateConnected ||
+        state == webrtc.RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+      return;
+    }
 
-    debugPrint('🛡️ [ICE_WATCHDOG] Started for $userId (Reason: $reason)');
-    _iceWatchdogs[userId] = Timer(_iceWatchdogTimeout, () {
-      final peer = _peers[userId];
-      if (peer != null) {
-        final rawState = peer.iceConnectionState;
-        // [HARDENING]: Ensure we log the actual Enum string if .name is missing/null
-        final String stateStr =
-            rawState != null ? rawState.toString().split('.').last : 'null';
-
-        if (rawState !=
-                webrtc.RTCIceConnectionState.RTCIceConnectionStateConnected &&
-            rawState !=
-                webrtc.RTCIceConnectionState.RTCIceConnectionStateCompleted) {
-          debugPrint(
-              '🚨 [ICE_WATCHDOG] EXPIRED for $userId! State: $stateStr. Triggering failure callback.');
-          onIceFailure?.call(userId, stateStr);
-        }
+    final existing = _iceWatchdogs[userId];
+    if (existing != null) {
+      if (existing.callId == callId &&
+          existing.peerGeneration == peerGeneration &&
+          existing.negotiationId == negotiationId &&
+          existing.timer.isActive) {
+        return; // Avoid duplicate timer for identical lifecycle & negotiation
       }
-      _iceWatchdogs.remove(userId);
-    });
-  }
-
-  void _stopIceWatchdog(String userId) {
-    if (_iceWatchdogs.containsKey(userId)) {
-      debugPrint('🛡️ [ICE_WATCHDOG] Stopped for $userId (Connection Healthy)');
-      _iceWatchdogs[userId]?.cancel();
+      existing.timer.cancel();
       _iceWatchdogs.remove(userId);
     }
+
+    final cidLabel =
+        (negotiationId != null && negotiationId.isNotEmpty) ? negotiationId : 'none';
+    debugPrint(
+        '🛡️ [ICE_WATCHDOG] Started for $userId (callId=$callId, gen=$peerGeneration, cid=$cidLabel, Reason: $reason)');
+    CallDiagLogger.log(
+        '[CALL_DIAG] ICE_WATCHDOG_ARMED: callId=$callId, peer=$userId, gen=$peerGeneration, cid=$cidLabel, reason=$reason, timeout=${_iceWatchdogTimeout.inSeconds}s');
+
+    final timer = Timer(_iceWatchdogTimeout, () {
+      final entry = _iceWatchdogs[userId];
+      if (entry == null ||
+          entry.callId != callId ||
+          entry.peerGeneration != peerGeneration ||
+          entry.negotiationId != negotiationId) {
+        return;
+      }
+      _iceWatchdogs.remove(userId);
+
+      final livePeer = _peers[userId];
+      if (livePeer == null ||
+          livePeer.isDisposed ||
+          livePeer.peerGeneration != peerGeneration) {
+        CallDiagLogger.log(
+            '[CALL_DIAG] ICE_WATCHDOG_IGNORED_STALE: callId=$callId, peer=$userId, expectedGen=$peerGeneration, currentGen=${livePeer?.peerGeneration ?? -1}');
+        return;
+      }
+      if (negotiationId != null &&
+          negotiationId.isNotEmpty &&
+          getCurrentNegotiationId != null &&
+          getCurrentNegotiationId() != negotiationId) {
+        CallDiagLogger.log(
+            '[CALL_DIAG] ICE_WATCHDOG_IGNORED_STALE_NEGOTIATION: callId=$callId, peer=$userId, gen=$peerGeneration, expectedCid=$negotiationId, currentCid=${getCurrentNegotiationId() ?? 'none'}');
+        return;
+      }
+
+      final rawState = livePeer.iceConnectionState;
+      final String stateStr =
+          rawState != null ? rawState.toString().split('.').last : 'null';
+
+      if (rawState !=
+              webrtc.RTCIceConnectionState.RTCIceConnectionStateConnected &&
+          rawState !=
+              webrtc.RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+        debugPrint(
+            '🚨 [ICE_WATCHDOG] EXPIRED for $userId! State: $stateStr. Triggering failure callback.');
+        CallDiagLogger.log(
+            '[CALL_DIAG] ICE_WATCHDOG_EXPIRED: callId=$callId, peer=$userId, gen=$peerGeneration, cid=$cidLabel, state=$stateStr');
+        onIceFailure?.call(userId, stateStr);
+      }
+    });
+
+    _iceWatchdogs[userId] = _IceWatchdogEntry(
+      callId: callId,
+      peerGeneration: peerGeneration,
+      negotiationId: negotiationId,
+      timer: timer,
+    );
+  }
+
+  void stopIceWatchdog(String userId) => _stopIceWatchdog(userId);
+
+  void _stopIceWatchdog(String userId) {
+    final entry = _iceWatchdogs.remove(userId);
+    if (entry != null) {
+      debugPrint('🛡️ [ICE_WATCHDOG] Stopped for $userId (Connection Healthy)');
+      entry.timer.cancel();
+    }
+  }
+
+  void cancelAllIceWatchdogs() {
+    for (final entry in _iceWatchdogs.values) {
+      entry.timer.cancel();
+    }
+    _iceWatchdogs.clear();
   }
 
   void _handleIceStateChange(
@@ -1230,11 +1770,62 @@ class WebRTCConnectionManager {
     }
   }
 
-  void toggleAudio(bool isMuted) {
+  bool _isAudioMuted =
+      false; // [PHASE 03.19B]: Authoritative local mic mute state
+  bool get isAudioMuted => _isAudioMuted;
+
+  void toggleAudio(bool isMuted, {String? callId}) {
+    _isAudioMuted = isMuted;
+    final cid = callId ?? 'unknown';
+    CallDiagLogger.log(
+        '[CALL_DIAG] MIC_MUTE_REQUESTED: callId=$cid, muted=$isMuted');
     debugPrint('🎙️ WebRTC: Toggling Audio -> Muted: $isMuted');
+
+    var localTrackCount = 0;
     localStream?.getAudioTracks().forEach((track) {
       track.enabled = !isMuted;
+      localTrackCount++;
     });
+
+    // [PHASE 03.19B]: Synchronize all active audio RTCRtpSenders across peers
+    // (critical on Windows desktop where sender track may diverge from localStream).
+    // Never modifies remote tracks or video senders.
+    unawaited(_syncAudioSendersMuteState(isMuted, cid, localTrackCount));
+  }
+
+  Future<void> _syncAudioSendersMuteState(
+      bool isMuted, String callId, int localTrackCount) async {
+    var audioSenderCount = 0;
+    final senderTrackIds = <String>[];
+    final senderTrackEnabledStates = <bool>[];
+    var peerGen = 0;
+    final localTrackEnabledStates = localStream
+            ?.getAudioTracks()
+            .map((t) => t.enabled)
+            .toList() ??
+        const <bool>[];
+    try {
+      for (final peer in _peers.values) {
+        if (peer.isDisposed) continue;
+        if (peerGen == 0) peerGen = peer.peerGeneration;
+        final senders = await peer.pc.getSenders();
+        for (final sender in senders) {
+          final track = sender.track;
+          if (track != null && track.kind == 'audio') {
+            track.enabled = !isMuted;
+            audioSenderCount++;
+            senderTrackIds.add(track.id ?? 'unknown');
+            senderTrackEnabledStates.add(track.enabled);
+          }
+        }
+      }
+      final eventName = isMuted ? 'MIC_MUTE_APPLIED' : 'MIC_UNMUTE_APPLIED';
+      CallDiagLogger.log(
+          '[CALL_DIAG] $eventName: callId=$callId, gen=$peerGen, muted=$isMuted, localTracks=$localTrackCount, localTrackEnabled=${localTrackEnabledStates.join(",")}, audioSenders=$audioSenderCount, senderTrackIds=${senderTrackIds.join(",")}, senderTrackEnabled=${senderTrackEnabledStates.join(",")}, ts=${DateTime.now().toIso8601String()}');
+    } catch (e) {
+      CallDiagLogger.log(
+          '[CALL_DIAG] MIC_MUTE_APPLY_FAILED: callId=$callId, gen=$peerGen, muted=$isMuted, error=${e.runtimeType}');
+    }
   }
 
   void toggleVideo(bool isVideoOn) {
@@ -1315,51 +1906,516 @@ class WebRTCConnectionManager {
     }
   }
 
-  /// [Stage R7]: Handle incoming ICE candidate securely (buffer if needed)
-  Future<void> addIncomingCandidate(
-      String remoteUserId, webrtc.RTCIceCandidate candidate) async {
-    final pc = _peers[remoteUserId];
-    if (pc == null) return;
+  /// [PHASE 03.18]: Handle incoming ICE candidate securely.
+  /// Buffers when PC is null or RemoteDescription is not yet set, deduplicates
+  /// only after confirmed native application, and emits CALL_DIAG lifecycle events.
+  /// [PHASE 03.28]: Per-peer generation-scoped candidate counters for
+  /// structured ICE diagnostics.
+  final Map<String, ({int gen, int localGen, int remoteRecv, int remoteApplied, int remoteDeferred, int remoteFailed})>
+      _peerCandidateCounters = {};
 
-    // [PRODUCTION_GUARD]: Strictly buffer candidates until SDP negotiation is complete.
-    // For Answerer: need RemoteOffer + LocalAnswer (SignalingState.Stable)
-    // For Initiator: need LocalOffer + RemoteAnswer (SignalingState.Stable)
-    final signalingState = pc.pc.signalingState;
-    final bool isSafe =
-        signalingState == webrtc.RTCSignalingState.RTCSignalingStateStable;
-
-    if (isSafe) {
-      // Safe to add
-      await pc.addCandidate(candidate);
+  void recordLocalCandidateGenerated(String remoteUserId) {
+    final peer = _peers[remoteUserId];
+    final gen = peer?.peerGeneration ?? 0;
+    final prev = _peerCandidateCounters[remoteUserId];
+    if (prev == null || prev.gen != gen) {
+      _peerCandidateCounters[remoteUserId] = (
+        gen: gen,
+        localGen: 1,
+        remoteRecv: 0,
+        remoteApplied: 0,
+        remoteDeferred: 0,
+        remoteFailed: 0,
+      );
     } else {
-      // Buffer it
-      debugPrint(
-          '🧊 ICE: Buffering candidate for $remoteUserId (SignalingState: $signalingState)');
-      _pendingCandidates.putIfAbsent(remoteUserId, () => []).add(candidate);
+      _peerCandidateCounters[remoteUserId] = (
+        gen: gen,
+        localGen: prev.localGen + 1,
+        remoteRecv: prev.remoteRecv,
+        remoteApplied: prev.remoteApplied,
+        remoteDeferred: prev.remoteDeferred,
+        remoteFailed: prev.remoteFailed,
+      );
     }
   }
 
-  /// [Stage R7]: Drain buffered candidates after SetRemoteDescription
-  Future<void> drainCandidates(String remoteUserId) async {
-    final pc = _peers[remoteUserId];
-    final candidates = _pendingCandidates[remoteUserId];
-    if (pc == null || candidates == null || candidates.isEmpty) return;
+  void _recordRemoteCandidateMetric(
+    String remoteUserId,
+    int gen, {
+    bool received = false,
+    bool applied = false,
+    bool deferred = false,
+    bool failed = false,
+  }) {
+    final prev = _peerCandidateCounters[remoteUserId];
+    final base = (prev == null || (gen > 0 && prev.gen != gen && prev.gen != 0))
+        ? (
+            gen: gen,
+            localGen: 0,
+            remoteRecv: 0,
+            remoteApplied: 0,
+            remoteDeferred: 0,
+            remoteFailed: 0,
+          )
+        : prev;
+    _peerCandidateCounters[remoteUserId] = (
+      gen: gen > 0 ? gen : base.gen,
+      localGen: base.localGen,
+      remoteRecv: base.remoteRecv + (received ? 1 : 0),
+      remoteApplied: base.remoteApplied + (applied ? 1 : 0),
+      remoteDeferred: base.remoteDeferred + (deferred ? 1 : 0),
+      remoteFailed: base.remoteFailed + (failed ? 1 : 0),
+    );
+  }
 
-    debugPrint(
-        '🧊 ICE: Draining ${candidates.length} candidates for $remoteUserId');
-    for (var c in candidates) {
+  /// [PHASE 03.29]: Optional diagnostic log sink override for deterministic
+  /// unit tests (defaults to [CallDiagLogger.log]).
+  @visibleForTesting
+  void Function(String line)? diagLogOverride;
+
+  void _emitDiag(String line) {
+    (diagLogOverride ?? CallDiagLogger.log)(line);
+  }
+
+  /// [PHASE 03.29]: Wires generation-safe signaling-state unlock and truthful
+  /// native candidate-drain reporting onto a [SovereignPeer].
+  void _attachPeerLifecycleHooks(
+    String remoteUserId,
+    SovereignPeer peer, {
+    Function(webrtc.RTCSignalingState)? onSignalingStateChanged,
+  }) {
+    peer.diagLog = _emitDiag;
+    peer.isCurrentGenerationGuard = () =>
+        identical(_peers[remoteUserId], peer) && !peer.isDisposed;
+    peer.onCandidateNativeOutcome = _handleQueuedPeerCandidateOutcome;
+
+    peer.pc.onSignalingState = (state) {
+      debugPrint('🚦 WebRTC: Peer $remoteUserId Signaling state: $state');
+      if (!identical(_peers[remoteUserId], peer) || peer.isDisposed) {
+        return;
+      }
+      peer.notifySignalingStateChanged(state);
+      onSignalingStateChanged?.call(state);
+      if (state == webrtc.RTCSignalingState.RTCSignalingStateStable) {
+        unawaited(drainCandidates(remoteUserId));
+      }
+    };
+  }
+
+  /// [PHASE 03.29]: Test-only hook to register a [SovereignPeer] backed by a
+  /// fake `RTCPeerConnection` with full production lifecycle wiring.
+  @visibleForTesting
+  void registerPeerForTesting(
+    String remoteUserId,
+    SovereignPeer peer, {
+    Function(webrtc.RTCSignalingState)? onSignalingStateChanged,
+  }) {
+    _peers[remoteUserId] = peer;
+    _attachPeerLifecycleHooks(
+      remoteUserId,
+      peer,
+      onSignalingStateChanged: onSignalingStateChanged,
+    );
+  }
+
+  /// [PHASE 03.29]: Test-only cleanup of peer maps and candidate state.
+  @visibleForTesting
+  void resetPeerStateForTesting(String remoteUserId) {
+    _peers.remove(remoteUserId);
+    _pendingCandidates.remove(remoteUserId);
+    _seenCandidateKeys.remove(remoteUserId);
+    _peerCandidateCounters.remove(remoteUserId);
+  }
+
+  void _handleQueuedPeerCandidateOutcome(
+    SovereignPeer peer,
+    webrtc.RTCIceCandidate candidate,
+    IceCandidateDeliveryStatus status, {
+    String? callId,
+    String transport = 'unknown',
+    Object? error,
+  }) {
+    if (!identical(_peers[peer.userId], peer) || peer.isDisposed) {
+      return;
+    }
+    final raw = candidate.candidate ?? '';
+    final fp = '${candidate.sdpMid}_${candidate.sdpMLineIndex}_${raw.hashCode}';
+    final meta = _safeCandidateMeta(candidate);
+    final candKey = '${peer.peerGeneration}_$fp';
+    final appliedSet = _seenCandidateKeys.putIfAbsent(peer.userId, () => {});
+
+    if (status == IceCandidateDeliveryStatus.applied) {
+      appliedSet.add(candKey);
+      _recordRemoteCandidateMetric(peer.userId, peer.peerGeneration,
+          applied: true);
+      _emitDiag(
+          '[CALL_DIAG] ICE_CANDIDATE_APPLIED: callId=${callId ?? 'unknown'}, peer=${peer.userId}, gen=${peer.peerGeneration}, fp=$fp, $meta, transport=$transport, source=peer_queue_drain');
+    } else if (status == IceCandidateDeliveryStatus.failed) {
+      _recordRemoteCandidateMetric(peer.userId, peer.peerGeneration,
+          failed: true);
+      _emitDiag(
+          '[CALL_DIAG] ICE_CANDIDATE_APPLY_FAILED: callId=${callId ?? 'unknown'}, peer=${peer.userId}, gen=${peer.peerGeneration}, fp=$fp, $meta, transport=$transport, source=peer_queue_drain, reason=native_application_failed, error=${error.runtimeType}');
+    }
+  }
+
+  PeerIceCandidateCounters getPeerIceCandidateCounters(String remoteUserId) {
+    final peer = _peers[remoteUserId];
+    final currentGen = peer?.peerGeneration ?? 0;
+    final peerQueued = (peer != null && !peer.isDisposed) ? peer.iceQueue.length : 0;
+    final pendingCount =
+        (_pendingCandidates[remoteUserId]?.length ?? 0) + peerQueued;
+    final entry = _peerCandidateCounters[remoteUserId];
+    if (entry == null ||
+        (currentGen > 0 && entry.gen != 0 && entry.gen != currentGen)) {
+      return PeerIceCandidateCounters(
+        remoteDeferred: pendingCount,
+      );
+    }
+    return PeerIceCandidateCounters(
+      localGenerated: entry.localGen,
+      remoteReceived: entry.remoteRecv,
+      remoteApplied: entry.remoteApplied,
+      remoteDeferred: pendingCount,
+      remoteFailed: entry.remoteFailed,
+    );
+  }
+
+  /// [PHASE 03.28]: Identifies expected platform exceptions thrown by
+  /// `RTCPeerConnection.getRemoteDescription()` (notably Windows `flutter_webrtc`)
+  /// when no remote description has been set yet.
+  static bool isRemoteDescriptionNotReadyError(Object error) {
+    final msg = error.toString().toLowerCase();
+    return msg.contains('not remote description') ||
+        msg.contains('no remote description') ||
+        msg.contains('remote description is null') ||
+        msg.contains('remotedescription is null') ||
+        msg.contains('null object reference');
+  }
+
+  /// [PHASE 03.28]: Safely queries `getRemoteDescription()`, distinguishing
+  /// expected not-ready platform exceptions from unexpected WebRTC errors.
+  static Future<
+      ({
+        webrtc.RTCSessionDescription? description,
+        bool isNotReadyException,
+        Object? unexpectedError,
+      })> safeGetRemoteDescription(
+    Future<webrtc.RTCSessionDescription?> Function() getter,
+  ) async {
+    try {
+      final desc = await getter();
+      final hasSdp = desc != null && (desc.sdp?.isNotEmpty ?? false);
+      return (
+        description: hasSdp ? desc : null,
+        isNotReadyException: false,
+        unexpectedError: null,
+      );
+    } catch (e) {
+      if (isRemoteDescriptionNotReadyError(e)) {
+        return (
+          description: null,
+          isNotReadyException: true,
+          unexpectedError: null,
+        );
+      }
+      return (
+        description: null,
+        isNotReadyException: false,
+        unexpectedError: e,
+      );
+    }
+  }
+
+  /// [PHASE 03.29]: Truthful candidate delivery API returning the exact
+  /// [IceCandidateDeliveryStatus] (`applied`, `queued`, `rejected`, `failed`).
+  Future<IceCandidateDeliveryStatus> addIncomingCandidateWithStatus(
+    String remoteUserId,
+    webrtc.RTCIceCandidate candidate, {
+    String? callId,
+    String transport = 'unknown',
+  }) async {
+    final raw = candidate.candidate ?? '';
+    if (raw.isEmpty) return IceCandidateDeliveryStatus.rejected;
+
+    final fp = '${candidate.sdpMid}_${candidate.sdpMLineIndex}_${raw.hashCode}';
+    final meta = _safeCandidateMeta(candidate);
+    final pc = _peers[remoteUserId];
+
+    if (pc == null || pc.isDisposed) {
+      _recordRemoteCandidateMetric(remoteUserId, 0, received: true);
+      final buffered = _pendingCandidates.putIfAbsent(remoteUserId, () => []);
+      final alreadyBuffered = buffered.any((c) =>
+          '${c.sdpMid}_${c.sdpMLineIndex}_${(c.candidate ?? '').hashCode}' ==
+          fp);
+      if (!alreadyBuffered) {
+        buffered.add(candidate);
+        _recordRemoteCandidateMetric(remoteUserId, 0, deferred: true);
+        _emitDiag(
+            '[CALL_DIAG] ICE_CANDIDATE_BUFFERED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=0, fp=$fp, $meta, transport=$transport, reason=peer_connection_unavailable');
+      } else {
+        _emitDiag(
+            '[CALL_DIAG] ICE_CANDIDATE_DEDUPLICATED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=0, fp=$fp, transport=$transport, reason=duplicate_candidate');
+      }
+      return IceCandidateDeliveryStatus.queued;
+    }
+
+    final capturedGen = pc.peerGeneration;
+    _recordRemoteCandidateMetric(remoteUserId, capturedGen, received: true);
+    final candKey = '${capturedGen}_$fp';
+    final appliedSet = _seenCandidateKeys.putIfAbsent(remoteUserId, () => {});
+    if (appliedSet.contains(candKey)) {
+      _emitDiag(
+          '[CALL_DIAG] ICE_CANDIDATE_DEDUPLICATED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, transport=$transport, reason=duplicate_candidate');
+      return IceCandidateDeliveryStatus.rejected;
+    }
+
+    final remoteDescResult =
+        await safeGetRemoteDescription(() => pc.pc.getRemoteDescription());
+    if (remoteDescResult.unexpectedError != null) {
+      _emitDiag(
+          '[CALL_DIAG] REMOTE_DESCRIPTION_READ_ERROR: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, error=${remoteDescResult.unexpectedError.runtimeType}');
+    }
+    final remoteDesc = remoteDescResult.description;
+    final signalingState = pc.pc.signalingState;
+    final bool isSafe = remoteDesc != null &&
+        signalingState == webrtc.RTCSignalingState.RTCSignalingStateStable;
+
+    if (!isSafe) {
+      final buffered = _pendingCandidates.putIfAbsent(remoteUserId, () => []);
+      final alreadyBuffered = buffered.any((c) =>
+          '${c.sdpMid}_${c.sdpMLineIndex}_${(c.candidate ?? '').hashCode}' ==
+          fp);
+      if (!alreadyBuffered) {
+        buffered.add(candidate);
+        _recordRemoteCandidateMetric(remoteUserId, capturedGen, deferred: true);
+        _emitDiag(
+            '[CALL_DIAG] ICE_CANDIDATE_BUFFERED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, $meta, transport=$transport, reason=remote_description_not_ready, notReadyException=${remoteDescResult.isNotReadyException}');
+      }
+      return IceCandidateDeliveryStatus.queued;
+    }
+
+    try {
+      _emitDiag(
+          '[CALL_DIAG] ICE_CANDIDATE_APPLY_STARTED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, $meta, transport=$transport');
+      final status = await pc.addCandidate(
+        candidate,
+        callId: callId,
+        transport: transport,
+      );
+      if (_peers[remoteUserId]?.peerGeneration != capturedGen) {
+        _emitDiag(
+            '[CALL_DIAG] ICE_CANDIDATE_REJECTED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, reason=stale_peer_generation');
+        return IceCandidateDeliveryStatus.rejected;
+      }
+
+      switch (status) {
+        case IceCandidateDeliveryStatus.applied:
+          appliedSet.add(candKey);
+          _recordRemoteCandidateMetric(remoteUserId, capturedGen,
+              applied: true);
+          _emitDiag(
+              '[CALL_DIAG] ICE_CANDIDATE_APPLIED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, $meta, transport=$transport');
+          return IceCandidateDeliveryStatus.applied;
+        case IceCandidateDeliveryStatus.queued:
+          _recordRemoteCandidateMetric(remoteUserId, capturedGen,
+              deferred: true);
+          _emitDiag(
+              '[CALL_DIAG] ICE_CANDIDATE_QUEUED_FOR_UNLOCK: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, $meta, transport=$transport, reason=peer_negotiation_locked_or_not_stable');
+          return IceCandidateDeliveryStatus.queued;
+        case IceCandidateDeliveryStatus.rejected:
+          _emitDiag(
+              '[CALL_DIAG] ICE_CANDIDATE_REJECTED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, reason=peer_guard_rejected');
+          return IceCandidateDeliveryStatus.rejected;
+        case IceCandidateDeliveryStatus.failed:
+          _recordRemoteCandidateMetric(remoteUserId, capturedGen, failed: true);
+          _emitDiag(
+              '[CALL_DIAG] ICE_CANDIDATE_APPLY_FAILED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, $meta, transport=$transport, reason=native_application_failed');
+          return IceCandidateDeliveryStatus.failed;
+      }
+    } catch (e) {
+      _recordRemoteCandidateMetric(remoteUserId, capturedGen, failed: true);
+      _emitDiag(
+          '[CALL_DIAG] ICE_CANDIDATE_APPLY_FAILED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, $meta, transport=$transport, reason=native_application_failed, error=${e.runtimeType}');
+      return IceCandidateDeliveryStatus.failed;
+    }
+  }
+
+  /// Backward-compatible wrapper returning `true` ONLY when the candidate was
+  /// genuinely applied to the native `RTCPeerConnection`.
+  Future<bool> addIncomingCandidate(
+    String remoteUserId,
+    webrtc.RTCIceCandidate candidate, {
+    String? callId,
+    String transport = 'unknown',
+  }) async {
+    final status = await addIncomingCandidateWithStatus(
+      remoteUserId,
+      candidate,
+      callId: callId,
+      transport: transport,
+    );
+    return status == IceCandidateDeliveryStatus.applied;
+  }
+
+  // [PHASE 03.10]: Safe candidate type & protocol extractor (never logs IPs/ports/credentials)
+  static String _safeCandidateMeta(webrtc.RTCIceCandidate candidate) {
+    final raw = candidate.candidate ?? '';
+    final typeMatch =
+        RegExp(r'\btyp\s+(host|srflx|prflx|relay)\b').firstMatch(raw);
+    final protoMatch =
+        RegExp(r'\b(udp|tcp)\b', caseSensitive: false).firstMatch(raw);
+    final type = typeMatch?.group(1) ?? 'unknown';
+    final proto = protoMatch?.group(1)?.toLowerCase() ?? 'unknown';
+    return 'type=$type, proto=$proto';
+  }
+
+  final Map<String, Set<String>> _seenCandidateKeys = {};
+
+  /// [PHASE 03.16]: Ensure callee's local audio track is bound to the negotiated
+  /// remote audio transceiver (Unified Plan) with SendRecv direction before createAnswer().
+  /// Prevents duplicate transceivers and fixes Android callee outbound RTP sent=0.
+  Future<bool> ensureLocalAudioBoundForAnswer(String remoteUserId) async {
+    final peer = _peers[remoteUserId];
+    if (peer == null || peer.isDisposed) return false;
+    final audioTrack = localStream?.getAudioTracks().firstOrNull;
+    if (audioTrack == null) {
+      debugPrint(
+          '⚠️ [PHASE 03.16] ensureLocalAudioBoundForAnswer: No local audio track for $remoteUserId');
+      return false;
+    }
+
+    try {
+      final transceivers = await peer.pc.getTransceivers();
+      webrtc.RTCRtpTransceiver? matchedAudio;
+      for (final t in transceivers) {
+        final isAudio = t.receiver.track?.kind == 'audio' ||
+            t.sender.track?.kind == 'audio';
+        if (isAudio && t.mid.isNotEmpty) {
+          matchedAudio = t;
+          break;
+        }
+      }
+      // Fallback to first audio transceiver if mid not yet populated
+      matchedAudio ??= transceivers.where((t) {
+        return t.receiver.track?.kind == 'audio' ||
+            t.sender.track?.kind == 'audio';
+      }).firstOrNull;
+
+      if (matchedAudio != null) {
+        audioTrack.enabled = !_isAudioMuted;
+        if (matchedAudio.sender.track?.id != audioTrack.id) {
+          await matchedAudio.sender.replaceTrack(audioTrack);
+        }
+        await matchedAudio.setDirection(webrtc.TransceiverDirection.SendRecv);
+        debugPrint(
+            '✅ [PHASE 03.16] CALLEE_AUDIO_SENDER_BOUND: peer=$remoteUserId, gen=${peer.peerGeneration}, trackEnabled=${audioTrack.enabled}, direction=SendRecv');
+        return true;
+      }
+
+      // No audio transceiver found -> attach once via addTrack
+      audioTrack.enabled = !_isAudioMuted;
+      await peer.addTrack(audioTrack, localStream!);
+      debugPrint(
+          '✅ [PHASE 03.16] CALLEE_AUDIO_TRACK_ADDED: peer=$remoteUserId, gen=${peer.peerGeneration}, trackEnabled=${audioTrack.enabled}');
+      return true;
+    } catch (e) {
+      debugPrint(
+          '⚠️ [PHASE 03.16] ensureLocalAudioBoundForAnswer failed for $remoteUserId: $e');
+      return false;
+    }
+  }
+
+  /// [PHASE 03.18 / 03.28 / 03.29]: Drain buffered candidates after SetRemoteDescription
+  Future<void> drainCandidates(String remoteUserId, {String? callId}) async {
+    final pc = _peers[remoteUserId];
+    if (pc == null || pc.isDisposed) return;
+
+    final remoteDescResult =
+        await safeGetRemoteDescription(() => pc.pc.getRemoteDescription());
+    if (remoteDescResult.unexpectedError != null) {
+      _emitDiag(
+          '[CALL_DIAG] REMOTE_DESCRIPTION_READ_ERROR: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=${pc.peerGeneration}, stage=drain, error=${remoteDescResult.unexpectedError.runtimeType}');
+    }
+    if (remoteDescResult.description == null) return;
+
+    final pending = _pendingCandidates.remove(remoteUserId);
+    if (pending == null || pending.isEmpty) return;
+
+    final capturedGen = pc.peerGeneration;
+    final appliedSet = _seenCandidateKeys.putIfAbsent(remoteUserId, () => {});
+    var appliedCount = 0;
+    var queuedCount = 0;
+    var failedCount = 0;
+
+    _emitDiag(
+        '[CALL_DIAG] ICE_CANDIDATE_BUFFER_DRAIN_STARTED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, count=${pending.length}');
+    for (final c in pending) {
+      if (!identical(_peers[remoteUserId], pc) ||
+          _peers[remoteUserId]?.peerGeneration != capturedGen) {
+        _emitDiag(
+            '[CALL_DIAG] ICE_CANDIDATE_REJECTED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, reason=stale_peer_generation');
+        break;
+      }
+      final raw = c.candidate ?? '';
+      final fp = '${c.sdpMid}_${c.sdpMLineIndex}_${raw.hashCode}';
+      final candKey = '${capturedGen}_$fp';
+      if (appliedSet.contains(candKey)) continue;
+      final meta = _safeCandidateMeta(c);
       try {
-        await pc.addCandidate(c);
+        final status = await pc.addCandidate(
+          c,
+          callId: callId,
+          transport: 'buffered',
+        );
+        if (!identical(_peers[remoteUserId], pc) ||
+            _peers[remoteUserId]?.peerGeneration != capturedGen) {
+          _emitDiag(
+              '[CALL_DIAG] ICE_CANDIDATE_REJECTED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, reason=stale_peer_generation');
+          break;
+        }
+        switch (status) {
+          case IceCandidateDeliveryStatus.applied:
+            appliedSet.add(candKey);
+            appliedCount++;
+            _recordRemoteCandidateMetric(remoteUserId, capturedGen,
+                applied: true);
+            _emitDiag(
+                '[CALL_DIAG] ICE_CANDIDATE_APPLIED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, $meta, transport=buffered');
+            break;
+          case IceCandidateDeliveryStatus.queued:
+            queuedCount++;
+            _recordRemoteCandidateMetric(remoteUserId, capturedGen,
+                deferred: true);
+            _emitDiag(
+                '[CALL_DIAG] ICE_CANDIDATE_QUEUED_FOR_UNLOCK: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, $meta, transport=buffered, reason=peer_negotiation_locked_or_not_stable');
+            break;
+          case IceCandidateDeliveryStatus.rejected:
+            _emitDiag(
+                '[CALL_DIAG] ICE_CANDIDATE_REJECTED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, reason=peer_guard_rejected');
+            break;
+          case IceCandidateDeliveryStatus.failed:
+            failedCount++;
+            _recordRemoteCandidateMetric(remoteUserId, capturedGen,
+                failed: true);
+            _emitDiag(
+                '[CALL_DIAG] ICE_CANDIDATE_APPLY_FAILED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, $meta, transport=buffered, reason=native_application_failed');
+            break;
+        }
       } catch (e) {
-        debugPrint('⚠️ ICE: Drain candidate error (skipping): $e');
+        failedCount++;
+        _recordRemoteCandidateMetric(remoteUserId, capturedGen, failed: true);
+        _emitDiag(
+            '[CALL_DIAG] ICE_CANDIDATE_APPLY_FAILED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, fp=$fp, $meta, transport=buffered, reason=native_application_failed, error=${e.runtimeType}');
       }
     }
-    _pendingCandidates.remove(remoteUserId);
+    _emitDiag(
+        '[CALL_DIAG] ICE_CANDIDATE_BUFFER_DRAIN_COMPLETED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=$capturedGen, applied=$appliedCount, queued=$queuedCount, failed=$failedCount');
   }
 
   /// [Stage R25]: Clear all buffered candidates (used during ICE Restart)
   void clearCandidates(String remoteUserId) {
     _pendingCandidates.remove(remoteUserId);
+    _seenCandidateKeys.remove(remoteUserId);
     debugPrint('🧊 ICE: Clearing old candidates for $remoteUserId');
   }
 
@@ -1434,10 +2490,10 @@ class WebRTCConnectionManager {
 
     _peers.clear();
     _pendingCandidates.clear();
-    for (var timer in _iceWatchdogs.values) {
-      timer?.cancel();
-    }
-    _iceWatchdogs.clear();
+    cancelAllIceWatchdogs();
+    // [PHASE 03.26A]: Reset ICE transport policy to 'all' so a previous call's
+    // recovery policy cannot leak into a subsequent call.
+    _iceConfig['iceTransportPolicy'] = 'all';
     _isDisposing = false;
     debugPrint('✅ WebRTC: All hardware resources disposed (Sovereign).');
   }

@@ -1,6 +1,20 @@
 enum CallType { audio, video }
 
-enum CallStatus { ringing, accepted, ongoing, ended, missed, rejected, failed }
+enum CallStatus {
+  ringing,
+  accepted,
+  ongoing,
+  ended,
+  missed,
+  rejected,
+  failed;
+
+  bool get isTerminal =>
+      this == CallStatus.ended ||
+      this == CallStatus.missed ||
+      this == CallStatus.rejected ||
+      this == CallStatus.failed;
+}
 
 class CallSession {
   final String id;

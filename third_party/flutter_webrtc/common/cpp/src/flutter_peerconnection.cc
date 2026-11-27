@@ -1,5 +1,7 @@
 #include "flutter_peerconnection.h"
 
+#include <iostream>
+
 #include "base/scoped_ref_ptr.h"
 #include "flutter_data_channel.h"
 #include "flutter_frame_capturer.h"
@@ -1080,6 +1082,24 @@ void FlutterPeerConnection::AddTrack(
     std::vector<std::string> streamIds,
     std::unique_ptr<MethodResultProxy> result) {
   std::shared_ptr<MethodResultProxy> result_ptr(result.release());
+  if (!result_ptr) {
+    return;
+  }
+
+  const bool pc_valid = (pc != nullptr);
+  const bool track_valid = (track.get() != nullptr);
+  if (!pc_valid || !track_valid) {
+    std::cerr << "[flutter_webrtc] AddTrack failed: category=invalid_input"
+              << ", pcValid=" << (pc_valid ? "true" : "false")
+              << ", trackValid=" << (track_valid ? "true" : "false")
+              << ", streamIdsCount=" << streamIds.size() << std::endl;
+    result_ptr->Error(
+        "AddTrack",
+        !pc_valid ? "AddTrack failed: PeerConnection is null"
+                  : "AddTrack failed: MediaStreamTrack is null");
+    return;
+  }
+
   std::string kind = track->kind().std_string();
   if (0 == kind.compare("audio")) {
     auto sender =
@@ -1088,6 +1108,13 @@ void FlutterPeerConnection::AddTrack(
       result_ptr->Success(EncodableValue(rtpSenderToMap(sender)));
       return;
     }
+    std::cerr << "[flutter_webrtc] AddTrack failed: category=null_sender"
+              << ", kind=" << kind << ", pcValid=true, trackValid=true"
+              << ", streamIdsCount=" << streamIds.size() << std::endl;
+    result_ptr->Error(
+        "AddTrack",
+        "AddTrack failed: native pc->AddTrack returned null sender (kind=audio)");
+    return;
   } else if (0 == kind.compare("video")) {
     auto sender =
         pc->AddTrack(reinterpret_cast<RTCVideoTrack*>(track.get()), streamIds);
@@ -1095,8 +1122,20 @@ void FlutterPeerConnection::AddTrack(
       result_ptr->Success(EncodableValue(rtpSenderToMap(sender)));
       return;
     }
+    std::cerr << "[flutter_webrtc] AddTrack failed: category=null_sender"
+              << ", kind=" << kind << ", pcValid=true, trackValid=true"
+              << ", streamIdsCount=" << streamIds.size() << std::endl;
+    result_ptr->Error(
+        "AddTrack",
+        "AddTrack failed: native pc->AddTrack returned null sender (kind=video)");
+    return;
   }
-  result->Success();
+
+  std::cerr << "[flutter_webrtc] AddTrack failed: category=unsupported_kind"
+            << ", kind=" << kind << ", pcValid=true, trackValid=true"
+            << ", streamIdsCount=" << streamIds.size() << std::endl;
+  result_ptr->Error("AddTrack",
+                    "AddTrack failed: unsupported track kind (" + kind + ")");
 }
 
 void FlutterPeerConnection::RemoveTrack(

@@ -108,13 +108,13 @@
         <service
             android:name=".CallForegroundService"
             android:foregroundServiceType="phoneCall|microphone|camera"
-            android:stopWithTask="true" />
+            android:stopWithTask="false" />
 
         <!-- Foreground Service for flutter_foreground_task plugin -->
         <service
             android:name="com.pravera.flutter_foreground_task.service.ForegroundService"
             android:foregroundServiceType="phoneCall|microphone|camera"
-            android:stopWithTask="true" />
+            android:stopWithTask="false" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

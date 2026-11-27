@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc;
 import 'package:get/get.dart';
@@ -63,35 +64,40 @@ class CommunicationLiveScreen extends GetView<CommunicationController> {
                 return;
               }
 
-              // Initiate unified exit sequence (Stage R21.2)
-              await controller.exitGracefully();
+              // [PHASE 03.25]: Protect active calls from accidental system back navigation
+              await _handleBackNavigation(
+                context,
+                source: 'system_back_confirmed',
+                nonCallSource: 'system_back_non_call',
+              );
             },
             child: Scaffold(
               backgroundColor: theme.scaffoldBackgroundColor,
               appBar: _buildAppBar(context, theme),
               body: Stack(
                 children: [
-                  // [DEBUG]: Forensic visibility check
-                  Obx(() {
-                    if (!controller.showDebugOverlay.value) {
-                      return const SizedBox();
-                    }
-                    return Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      child: Container(
-                        color: Colors.red,
-                        padding: const EdgeInsets.all(4),
-                        child: Text(
-                          'Ending: ${controller.isEnding.value} | Status: ${controller.statusRx.value} | Parts: ${controller.participants.length}',
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 10),
-                          textAlign: TextAlign.center,
+                  // [DEBUG]: Forensic visibility check (debug mode only)
+                  if (kDebugMode)
+                    Obx(() {
+                      if (!controller.showDebugOverlay.value) {
+                        return const SizedBox();
+                      }
+                      return Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        child: Container(
+                          color: Colors.red,
+                          padding: const EdgeInsets.all(4),
+                          child: Text(
+                            'Ending: ${controller.isEnding.value} | Status: ${controller.statusRx.value} | Parts: ${controller.participants.length}',
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 10),
+                            textAlign: TextAlign.center,
+                          ),
                         ),
-                      ),
-                    );
-                  }),
+                      );
+                    }),
 
                   // Main Content Layer (Fades out on end)
                   Obx(() => AnimatedOpacity(
@@ -203,38 +209,39 @@ class CommunicationLiveScreen extends GetView<CommunicationController> {
                     child: _buildControlsBar(context),
                   ),
 
-                  // [Debug] Sovereign Log Overlay
-                  Positioned(
-                    top: 50,
-                    left: 10,
-                    right: 10,
-                    height: 150,
-                    child: IgnorePointer(
-                      child: Obx(() {
-                        if (controller.debugLogs.isEmpty ||
-                            !controller.showDebugOverlay.value) {
-                          return const SizedBox();
-                        }
-                        return Container(
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.5),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: ListView.builder(
-                            itemCount: controller.debugLogs.length,
-                            itemBuilder: (c, i) => Text(
-                              controller.debugLogs[i],
-                              style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 10,
-                                  height: 1.2),
+                  // [Debug] Sovereign Log Overlay (debug mode only)
+                  if (kDebugMode)
+                    Positioned(
+                      top: 50,
+                      left: 10,
+                      right: 10,
+                      height: 150,
+                      child: IgnorePointer(
+                        child: Obx(() {
+                          if (controller.debugLogs.isEmpty ||
+                              !controller.showDebugOverlay.value) {
+                            return const SizedBox();
+                          }
+                          return Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.5),
+                              borderRadius: BorderRadius.circular(8),
                             ),
-                          ),
-                        );
-                      }),
+                            child: ListView.builder(
+                              itemCount: controller.debugLogs.length,
+                              itemBuilder: (c, i) => Text(
+                                controller.debugLogs[i],
+                                style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10,
+                                    height: 1.2),
+                              ),
+                            ),
+                          );
+                        }),
+                      ),
                     ),
-                  ),
 
                   // [UX_SAFEGUARD]: Headphone Hint for Windows
                   _buildHeadphoneHint(theme),
@@ -255,7 +262,11 @@ class CommunicationLiveScreen extends GetView<CommunicationController> {
       centerTitle: true,
       leading: IconButton(
         icon: const Icon(Icons.arrow_back),
-        onPressed: () => controller.exitGracefully(),
+        onPressed: () => _handleBackNavigation(
+          context,
+          source: 'appbar_back_confirmed',
+          nonCallSource: 'appbar_back_non_call',
+        ),
         tooltip: matL10n.backButtonTooltip,
       ),
       title: Column(
@@ -290,17 +301,18 @@ class CommunicationLiveScreen extends GetView<CommunicationController> {
           onPressed: () => Get.find<ThemeController>().toggleTheme(),
           tooltip: l10n.tooltipChangeTheme,
         ),
-        // Debug Toggle
-        IconButton(
-          icon: Obx(() => Icon(
-                Icons.bug_report,
-                color: controller.showDebugOverlay.value
-                    ? Colors.redAccent
-                    : theme.colorScheme.onSurface,
-              )),
-          onPressed: () => controller.showDebugOverlay.toggle(),
-          tooltip: 'Debug Logs',
-        ),
+        // Debug Toggle (debug mode only)
+        if (kDebugMode)
+          IconButton(
+            icon: Obx(() => Icon(
+                  Icons.bug_report,
+                  color: controller.showDebugOverlay.value
+                      ? Colors.redAccent
+                      : theme.colorScheme.onSurface,
+                )),
+            onPressed: () => controller.showDebugOverlay.toggle(),
+            tooltip: 'Debug Logs',
+          ),
       ],
     );
   }
@@ -570,7 +582,7 @@ class CommunicationLiveScreen extends GetView<CommunicationController> {
                   backgroundColor: Colors.red[700]!,
                   iconColor: Colors.white,
                   onTap: () async {
-                    await controller.exitGracefully();
+                    await controller.exitGracefully(source: 'hangup_button');
                   },
                 ),
               ],
@@ -579,6 +591,58 @@ class CommunicationLiveScreen extends GetView<CommunicationController> {
         ),
       );
     });
+  }
+
+  /// [PHASE 03.25] Guard active calls against accidental system/AppBar back exits.
+  /// Explicit Hang-Up button bypasses this dialog and exits immediately.
+  Future<void> _handleBackNavigation(
+    BuildContext context, {
+    required String source,
+    required String nonCallSource,
+  }) async {
+    if (controller.isEnding.value) return;
+
+    final isActiveCall = type == CommunicationSessionType.call &&
+        controller.isActiveCallForExitGuard;
+    if (!isActiveCall) {
+      await controller.exitGracefully(source: nonCallSource);
+      return;
+    }
+
+    if (controller.isExitConfirmationOpen) return;
+    controller.isExitConfirmationOpen = true;
+    try {
+      final isArabic = Get.locale?.languageCode == 'ar';
+      final confirmed = await showDialog<bool>(
+        context: context,
+        barrierDismissible: true,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(isArabic ? 'إنهاء المكالمة؟' : 'End Call?'),
+          content: Text(
+            isArabic
+                ? 'المغادرة الآن ستنهي المكالمة الحالية.'
+                : 'Leaving this screen will end the current call.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: Text(isArabic ? 'متابعة المكالمة' : 'Continue Call'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+              child: Text(isArabic ? 'إنهاء المكالمة' : 'End Call'),
+            ),
+          ],
+        ),
+      );
+
+      if (confirmed == true) {
+        await controller.exitGracefully(source: source);
+      }
+    } finally {
+      controller.isExitConfirmationOpen = false;
+    }
   }
 
   void _showSettings(ThemeData theme) {

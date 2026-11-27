@@ -12,6 +12,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:talkmate_ai/config/app_config.dart';
 import 'package:talkmate_ai/controllers/auth_controller.dart';
 import 'package:talkmate_ai/core/app_brain/assimilation/engine/sovereign_communication_engine.dart';
+import 'package:talkmate_ai/core/communication/realtime_subscription_coordinator.dart';
 import 'package:talkmate_ai/data/models/chat_model.dart' as data_chat_models;
 import 'package:talkmate_ai/data/models/media_state_model.dart';
 import 'package:talkmate_ai/data/models/message_model.dart' as data_msg_models;
@@ -105,7 +106,14 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   final Map<String, Timer?> _typingTimers = {};
   final List<StreamSubscription> _uploadProgressSubs = [];
   StreamSubscription? _authStateSub;
-  RealtimeChannel? _statesChannel;
+  final RealtimeSubscriptionCoordinator _statesChannelCoordinator =
+      RealtimeSubscriptionCoordinator(
+    ownerName: 'chat_message_state',
+    maxRetries: 4,
+    baseBackoff: const Duration(seconds: 3),
+    maxBackoff: const Duration(seconds: 30),
+    rateLimitMinBackoff: const Duration(seconds: 5),
+  );
   Worker? _authWorker;
   Worker? _uidWorker;
   Timer? _chatsRetryTimer;
@@ -985,6 +993,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     }
     _typingSubs.clear();
     _typingIndicators.clear();
+    // [PHASE 03.26A.3]: Cancel pending message-state retries & release channel on detach/logout.
+    unawaited(_statesChannelCoordinator.reset());
     // Cancel typing timers
     for (final timer in _typingTimers.values) {
       timer?.cancel();
@@ -3028,36 +3038,52 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   }
 
   Future<void> subscribeMessageState() async {
-    if (AppConfig.useMockData) return;
+    if (AppConfig.useMockData || isClosed) return;
     try {
       final deviceId = await DeviceIdentity.getId();
+      final channelKey = 'ui-state:$deviceId';
 
-      await _statesChannel?.unsubscribe();
-
-      _statesChannel = Supabase.instance.client
-          .channel('ui-state:$deviceId')
-          .onPostgresChanges(
-            event: PostgresChangeEvent.update,
-            schema: 'public',
-            table: 'message_delivery',
-            filter: PostgresChangeFilter(
-              type: PostgresChangeFilterType.eq,
-              column: 'device_id',
-              value: deviceId,
-            ),
-            callback: (payload) {
-              final msgId = payload.newRecord['message_id'] as String;
-              final status = payload.newRecord['status'] as String;
-              _messageStates[msgId] = _mapMessageState(status);
-            },
+      final outcome = await _statesChannelCoordinator.ensureSubscribed(
+        channelKey: channelKey,
+        createChannel: () {
+          final channel = Supabase.instance.client
+              .channel(channelKey)
+              .onPostgresChanges(
+                event: PostgresChangeEvent.update,
+                schema: 'public',
+                table: 'message_delivery',
+                filter: PostgresChangeFilter(
+                  type: PostgresChangeFilterType.eq,
+                  column: 'device_id',
+                  value: deviceId,
+                ),
+                callback: (payload) {
+                  final msgId = payload.newRecord['message_id'] as String;
+                  final status = payload.newRecord['status'] as String;
+                  _messageStates[msgId] = _mapMessageState(status);
+                },
+              );
+          return SupabaseRealtimeChannelHandle(
+            channel: channel,
+            channelIdentity: channelKey,
           );
-
-      _statesChannel?.subscribe((status, [error]) {
-        if (status == RealtimeSubscribeStatus.channelError) {
-          debugPrint('ChatController: message state channel error: $error');
-        }
-      });
-      debugPrint('Subscribed to message state updates for device: $deviceId');
+        },
+        removeChannel: (handle) async {
+          if (handle is SupabaseRealtimeChannelHandle) {
+            await Supabase.instance.client.removeChannel(handle.channel);
+          }
+        },
+        onFailed: (status, error) {
+          if (status == RealtimeSubscribeStatus.channelError) {
+            debugPrint('ChatController: message state channel error: $error');
+          }
+        },
+        shouldRetry: () => !isClosed,
+        waitTimeout: const Duration(seconds: 2),
+      );
+      if (outcome == RealtimeSubscriptionOutcome.subscribed) {
+        debugPrint('Subscribed to message state updates for device: $deviceId');
+      }
     } catch (e) {
       debugPrint('subscribeMessageState failed: $e');
     }
@@ -3090,7 +3116,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   @override
   void onClose() {
     _detachRealtime();
-    _statesChannel?.unsubscribe();
+    unawaited(_statesChannelCoordinator.dispose());
     _authWorker?.dispose();
     _uidWorker?.dispose();
     _authStateSub?.cancel();

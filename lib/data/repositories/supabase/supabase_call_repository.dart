@@ -1,6 +1,8 @@
 import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:talkmate_ai/core/utils/call_diag_logger.dart';
 import 'package:talkmate_ai/data/models/call_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_call_repository.dart';
 
@@ -8,6 +10,14 @@ class SupabaseCallRepository implements ICallRepository {
   SupabaseCallRepository();
 
   final _client = Supabase.instance.client;
+
+  /// Helper to strictly validate a required UUID parameter before calling PostgREST.
+  void _assertValidUUID(String id, String fieldName) {
+    if (!CallDiagLogger.isUUID(id)) {
+      CallDiagLogger.log('[CALL_DIAG] INVALID_UUID_REJECTED: field=$fieldName, value="$id"');
+      throw ArgumentError('Invalid UUID format for $fieldName: "$id"');
+    }
+  }
 
   // [Stage R22.5]: Resilience Helper
   Future<T> _retry<T>(Future<T> Function() action,
@@ -18,6 +28,7 @@ class SupabaseCallRepository implements ICallRepository {
         attempts++;
         return await action();
       } catch (e) {
+        if (e is ArgumentError) rethrow; // Do not retry validation failures
         if (attempts >= maxAttempts) rethrow;
         final bool isConnError = e.toString().contains('Connection closed') ||
             e.toString().contains('Connection terminated') ||
@@ -39,16 +50,18 @@ class SupabaseCallRepository implements ICallRepository {
     DateTime? createdAt,
     Map<String, dynamic>? metadata,
   }) async {
+    final cleanSender = senderId.trim();
+    final cleanReceiver = receiverId.trim();
+    _assertValidUUID(cleanSender, 'senderId');
+    _assertValidUUID(cleanReceiver, 'receiverId');
+
     return _retry(() async {
-      if (senderId.isEmpty || receiverId.isEmpty) {
-        throw 'Cannot create call: senderId or receiverId is empty';
-      }
       final now = createdAt ?? DateTime.now();
       final response = await _client
           .from('calls')
           .insert({
-            'caller_id': senderId,
-            'receiver_id': receiverId,
+            'caller_id': cleanSender,
+            'receiver_id': cleanReceiver,
             'type': isVideo ? 'video' : 'audio',
             'status': CallStatus.ringing.name,
             'created_at': now.toIso8601String(),
@@ -62,10 +75,15 @@ class SupabaseCallRepository implements ICallRepository {
 
   @override
   Stream<CallSession?> watchById(String callId) {
+    final cleanCallId = callId.trim();
+    if (!CallDiagLogger.isUUID(cleanCallId)) {
+      CallDiagLogger.log('[CALL_DIAG] INVALID_UUID_WATCH_REJECTED: callId="$callId"');
+      return Stream.value(null);
+    }
     return _client
         .from('calls')
         .stream(primaryKey: ['id'])
-        .eq('id', callId)
+        .eq('id', cleanCallId)
         .map((list) => list.isNotEmpty
             ? CallSession.fromJson(list.first, list.first['id'].toString())
             : null);
@@ -73,41 +91,64 @@ class SupabaseCallRepository implements ICallRepository {
 
   @override
   Future<CallSession?> getById(String callId) async {
+    final cleanCallId = callId.trim();
+    if (!CallDiagLogger.isUUID(cleanCallId)) {
+      CallDiagLogger.log('[CALL_DIAG] INVALID_UUID_GET_REJECTED: callId="$callId"');
+      return null;
+    }
     final response =
-        await _client.from('calls').select().eq('id', callId).maybeSingle();
+        await _client.from('calls').select().eq('id', cleanCallId).maybeSingle();
     if (response == null) return null;
     return CallSession.fromJson(response, response['id'].toString());
   }
 
   @override
   Future<void> updateStatus(String callId, CallStatus status) async {
+    final cleanCallId = callId.trim();
+    _assertValidUUID(cleanCallId, 'callId');
+
     await _retry(() async {
+      // 1. Concurrency-safe & idempotent check:
+      // If the call is already in a terminal state, don't revert or double-update.
+      final current = await getById(cleanCallId);
+      if (current != null && current.status.isTerminal) {
+        debugPrint(
+            'SupabaseCallRepository: Call $cleanCallId is already in terminal state (${current.status.name}), skipping update to ${status.name}.');
+        return;
+      }
+
       final Map<String, dynamic> data = {
         'status': status.name,
       };
 
       if (status == CallStatus.ongoing) {
         data['started_at'] = DateTime.now().toIso8601String();
-      } else if (status == CallStatus.ended ||
-          status == CallStatus.rejected ||
-          status == CallStatus.missed) {
+      } else if (status.isTerminal) {
         data['ended_at'] = DateTime.now().toIso8601String();
       }
 
-      await _client.from('calls').update(data).eq('id', callId);
+      await _client.from('calls').update(data).eq('id', cleanCallId);
     });
   }
 
   @override
   Future<void> updateMetadata(
       String callId, Map<String, dynamic> metadata) async {
+    final cleanCallId = callId.trim();
+    _assertValidUUID(cleanCallId, 'callId');
+
     await _retry(() async {
-      await _client.from('calls').update(metadata).eq('id', callId);
+      await _client.from('calls').update(metadata).eq('id', cleanCallId);
     });
   }
 
   @override
   Stream<List<CallSession>> watchUserCalls(String userId, {int limit = 50}) {
+    final cleanUserId = userId.trim();
+    if (!CallDiagLogger.isUUID(cleanUserId)) {
+      CallDiagLogger.log('[CALL_DIAG] INVALID_UUID_WATCH_USER_REJECTED: userId="$userId"');
+      return Stream.value(<CallSession>[]);
+    }
     // Native Supabase stream is more robust for error propagation
     return _client
         .from('calls')
@@ -117,8 +158,8 @@ class SupabaseCallRepository implements ICallRepository {
         .map((list) {
           final filtered = list
               .where((item) =>
-                  (item['sender_id'] ?? item['caller_id']) == userId ||
-                  (item['receiver_id'] ?? item['callee_id']) == userId)
+                  (item['sender_id'] ?? item['caller_id']) == cleanUserId ||
+                  (item['receiver_id'] ?? item['callee_id']) == cleanUserId)
               .map((json) => CallSession.fromJson(json, json['id'].toString()))
               .take(limit)
               .toList();
@@ -126,12 +167,12 @@ class SupabaseCallRepository implements ICallRepository {
         });
   }
 
-  // [Stage C8] Signaling is now handled via Realtime Broadcast in CommunicationController.
-  // These DB-based methods are legacy and should no longer be used for active signaling.
-
   @override
   Future<void> setOffer(String callId, String sdp,
       {Map<String, dynamic>? extra}) async {
+    final cleanCallId = callId.trim();
+    _assertValidUUID(cleanCallId, 'callId');
+
     await _retry(() async {
       final Map<String, dynamic> offerData = {'type': 'offer', 'sdp': sdp};
       if (extra != null) {
@@ -140,13 +181,16 @@ class SupabaseCallRepository implements ICallRepository {
 
       await _client.from('calls').update({
         'offer': offerData,
-      }).eq('id', callId);
+      }).eq('id', cleanCallId);
     });
   }
 
   @override
   Future<void> setAnswer(String callId, String sdp,
       {Map<String, dynamic>? extra}) async {
+    final cleanCallId = callId.trim();
+    _assertValidUUID(cleanCallId, 'callId');
+
     await _retry(() async {
       final Map<String, dynamic> answerData = {'type': 'answer', 'sdp': sdp};
       if (extra != null) {
@@ -154,18 +198,23 @@ class SupabaseCallRepository implements ICallRepository {
       }
       await _client.from('calls').update({
         'answer': answerData,
-      }).eq('id', callId);
+      }).eq('id', cleanCallId);
     });
   }
 
   @override
   Future<void> addCandidate(
       String callId, Map<String, dynamic> candidateData) async {
+    final cleanCallId = callId.trim();
+    if (!CallDiagLogger.isUUID(cleanCallId)) {
+      CallDiagLogger.log('[CALL_DIAG] INVALID_UUID_ADD_CANDIDATE_SKIPPED: callId="$callId"');
+      return;
+    }
     // Candidates are high volume. We use a shorter retry and non-blocking failure
     try {
       await _retry(() async {
         await _client.rpc('fn_add_call_candidate', params: {
-          'p_call_id': callId,
+          'p_call_id': cleanCallId,
           'p_candidate': candidateData,
         });
       }, maxAttempts: 2);
@@ -176,13 +225,18 @@ class SupabaseCallRepository implements ICallRepository {
 
   @override
   Future<void> clearGhostCalls(String userId) async {
+    final cleanUserId = userId.trim();
+    if (!CallDiagLogger.isUUID(cleanUserId)) {
+      CallDiagLogger.log('[CALL_DIAG] INVALID_UUID_CLEAR_GHOST_SKIPPED: userId="$userId"');
+      return;
+    }
     await _retry(() async {
       final now = DateTime.now().toIso8601String();
       // End calls where user is caller
       await _client
           .from('calls')
           .update({'status': CallStatus.ended.name, 'ended_at': now})
-          .eq('caller_id', userId)
+          .eq('caller_id', cleanUserId)
           .inFilter(
               'status', [CallStatus.ringing.name, CallStatus.ongoing.name]);
 
@@ -190,7 +244,7 @@ class SupabaseCallRepository implements ICallRepository {
       await _client
           .from('calls')
           .update({'status': CallStatus.missed.name, 'ended_at': now})
-          .eq('receiver_id', userId)
+          .eq('receiver_id', cleanUserId)
           .inFilter(
               'status', [CallStatus.ringing.name, CallStatus.ongoing.name]);
     });

@@ -17,6 +17,10 @@ class CallForegroundService : Service() {
         const val ACTION_STOP_SERVICE = "ACTION_STOP_SERVICE"
         const val ACTION_DECLINE_CALL = "ACTION_DECLINE_CALL"
 
+        // Thread-safe storage for pending action to propagate to Flutter
+        @Volatile
+        var pendingCallAction: MutableMap<String, String>? = null
+
         private const val CHANNEL_RINGING = "calls_ringing_v1"
         private const val CHANNEL_ACTIVE = "calls_active_v1"
         
@@ -36,16 +40,49 @@ class CallForegroundService : Service() {
         when (action) {
             ACTION_START_RINGING -> handleStartRinging(callerName, isVideo, callId, senderId)
             ACTION_START_ACTIVE_CALL -> handleStartActive(callerName, isVideo, callId, senderId)
-            ACTION_DECLINE_CALL, ACTION_STOP_SERVICE -> stopServiceAndRingtone()
+            ACTION_DECLINE_CALL -> handleDecline(callId)
+            ACTION_STOP_SERVICE -> handleStop(callId)
         }
 
         return START_NOT_STICKY
+    }
+
+    private fun handleDecline(callId: String) {
+        if (callId != "unknown") {
+            pendingCallAction = mutableMapOf(
+                "action" to "decline",
+                "callId" to callId
+            )
+        }
+        stopServiceAndRingtone()
+    }
+
+    private fun handleStop(callId: String) {
+        if (callId != "unknown") {
+            pendingCallAction = mutableMapOf(
+                "action" to "end",
+                "callId" to callId
+            )
+        }
+        stopServiceAndRingtone()
     }
 
     private fun stopServiceAndRingtone() {
         RingtoneController.stop()
         stopForeground(true)
         stopSelf()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        Log.d("CallService", "onTaskRemoved: application task swiped from Recents.")
+        // If the service is ringing (incoming call hasn't been answered yet),
+        // stop the ringtone and service so it does not ring orphaned in the background.
+        // For an ongoing active call, the foreground service stays alive with its ongoing notification.
+        if (RingtoneController.isRinging) {
+            Log.d("CallService", "Stopping orphaned ringing onTaskRemoved")
+            stopServiceAndRingtone()
+        }
     }
 
     private fun handleStartRinging(callerName: String, isVideo: Boolean, callId: String, senderId: String) {
@@ -186,6 +223,7 @@ class CallForegroundService : Service() {
 
         val endCallIntent = Intent(this, CallForegroundService::class.java).apply {
             action = ACTION_STOP_SERVICE
+            putExtra("call_id", callId)
         }
         val endCallPendingIntent = PendingIntent.getService(
             this, 1004, endCallIntent,

@@ -178,61 +178,78 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 border: Border.all(
                     color: theme.dividerColor.withValues(alpha: 0.1)),
               ),
-              child: Obx(() {
-                final displayPhoto = isMe ? _auth.userPhoto : _user?.photoUrl;
-                final displayName = isMe
-                    ? _auth.userName
-                    : (_user?.displayName ?? l10n.unknown);
-                final revision =
-                    isMe ? _auth.avatarRevision : (_user?.avatarRevision ?? 0);
+              child: isMe
+                  ? Obx(() {
+                      final displayPhoto = _auth.userPhotoRx.value;
+                      final displayName = _auth.userNameRx.value;
+                      final revision = _auth.avatarRevisionRx.value;
 
-                return Column(
-                  children: [
-                    AppAvatar(
-                      key: ValueKey(
-                          'profile_avatar_${isMe ? _auth.userId : widget.userId}_${displayPhoto}_$revision'),
-                      imageUrl: displayPhoto,
-                      initials: isMe
-                          ? (_auth.userName.isNotEmpty
-                              ? _auth.userName[0].toUpperCase()
-                              : 'U')
-                          : (_user?.initials ?? 'U'),
-                      radius: 50,
-                      imageVersion: revision.toString(),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      displayName.isNotEmpty ? displayName : l10n.unknown,
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: theme.textTheme.titleLarge?.color,
-                      ),
-                    ),
-                    if (isMe) ...[
-                      const SizedBox(height: 8),
-                      _buildStatusBadge(UserStatus.online),
-                    ] else if (_user?.status != null) ...[
-                      const SizedBox(height: 8),
-                      _buildStatusBadge(_user!.status),
-                    ],
-                    if (isMe) ...[
-                      const SizedBox(height: 24),
-                      ElevatedButton(
-                        onPressed: () => _auth.logout(),
-                        style: ElevatedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 32, vertical: 12),
-                          elevation: 0,
+                      return Column(
+                        children: [
+                          AppAvatar(
+                            key: ValueKey(
+                                'profile_avatar_${_auth.userIdRx.value}_${displayPhoto}_$revision'),
+                            imageUrl: displayPhoto,
+                            initials: displayName.isNotEmpty
+                                ? displayName[0].toUpperCase()
+                                : 'U',
+                            radius: 50,
+                            imageVersion: revision.toString(),
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            displayName.isNotEmpty ? displayName : l10n.unknown,
+                            style: theme.textTheme.titleLarge?.copyWith(
+                              fontWeight: FontWeight.bold,
+                              color: theme.textTheme.titleLarge?.color,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          _buildStatusBadge(UserStatus.online),
+                          const SizedBox(height: 24),
+                          ElevatedButton(
+                            onPressed: () => _auth.logout(),
+                            style: ElevatedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 32, vertical: 12),
+                              elevation: 0,
+                            ),
+                            child: Text(
+                              l10n.logout,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                        ],
+                      );
+                    })
+                  : Column(
+                      children: [
+                        AppAvatar(
+                          key: ValueKey(
+                              'profile_avatar_${widget.userId}_${_user?.photoUrl}_${_user?.avatarRevision ?? 0}'),
+                          imageUrl: _user?.photoUrl,
+                          initials: _user?.initials ?? 'U',
+                          radius: 50,
+                          imageVersion:
+                              (_user?.avatarRevision ?? 0).toString(),
                         ),
-                        child: Text(
-                          l10n.logout,
-                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        const SizedBox(height: 16),
+                        Text(
+                          _user?.displayName?.isNotEmpty == true
+                              ? _user!.displayName!
+                              : l10n.unknown,
+                          style: theme.textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.bold,
+                            color: theme.textTheme.titleLarge?.color,
+                          ),
                         ),
-                      ),
-                    ],
-                  ],
-                );
-              }),
+                        if (_user?.status != null) ...[
+                          const SizedBox(height: 8),
+                          _buildStatusBadge(_user!.status),
+                        ],
+                      ],
+                    ),
             ),
             const SizedBox(height: 32),
 

@@ -73,6 +73,10 @@ class MockCallRepository implements ICallRepository {
   Future<void> updateStatus(String callId, CallStatus status) async {
     final c = _calls[callId];
     if (c == null) return;
+    // Idempotent and terminal guard: do not resurrect or re-end
+    if (c.status.isTerminal && status != c.status) {
+      return;
+    }
     final updated = CallSession(
       id: c.id,
       senderId: c.senderId,
@@ -83,11 +87,7 @@ class MockCallRepository implements ICallRepository {
       createdAt: c.createdAt,
       startedAt:
           c.startedAt ?? (status == CallStatus.ongoing ? DateTime.now() : null),
-      endedAt: status == CallStatus.ended ||
-              status == CallStatus.missed ||
-              status == CallStatus.rejected
-          ? (c.endedAt ?? DateTime.now())
-          : c.endedAt,
+      endedAt: status.isTerminal ? (c.endedAt ?? DateTime.now()) : c.endedAt,
       metadata: c.metadata,
     );
     _calls[callId] = updated;
@@ -134,6 +134,7 @@ class MockCallRepository implements ICallRepository {
       status: CallStatus.ringing,
       createdAt: c.createdAt,
       metadata: meta,
+      offer: meta['offer'] as Map<String, dynamic>?,
     );
     _emitCall(callId);
   }
@@ -154,6 +155,8 @@ class MockCallRepository implements ICallRepository {
       createdAt: c.createdAt,
       startedAt: DateTime.now(),
       metadata: meta,
+      offer: c.offer,
+      answer: meta['answer'] as Map<String, dynamic>?,
     );
     _emitCall(callId);
   }

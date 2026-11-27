@@ -13,7 +13,9 @@ import 'package:talkmate_ai/core/app_brain/assimilation/engine/sovereign_communi
 import 'package:talkmate_ai/core/communication/call_notification_manager.dart';
 import 'package:talkmate_ai/core/communication/communication_controller.dart';
 import 'package:talkmate_ai/core/communication/communication_session.dart';
+import 'package:talkmate_ai/core/communication/outgoing_call_acceptance_coordinator.dart';
 import 'package:talkmate_ai/core/utils/app_logger.dart';
+import 'package:talkmate_ai/core/utils/call_diag_logger.dart';
 import 'package:talkmate_ai/data/models/call_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_call_repository.dart';
 import 'package:talkmate_ai/data/services/media_services.dart';
@@ -40,6 +42,8 @@ class CallManager extends GetxService
   final Rx<CallSession?> currentSession = Rx<CallSession?>(null);
   final Rx<CallStatus> callStatus = CallStatus.ended.obs;
   final Set<String> _shownCalls = {}; // Track shown calls in this session
+  final Set<String> _endedCallIds =
+      {}; // Track terminated call IDs to prevent resurrection
   DateTime? _callStartTime;
   bool isIncoming = false; // [MANDATORY_FIX]: Explicit pathway separation
   bool _isAppReady =
@@ -54,8 +58,23 @@ class CallManager extends GetxService
 
   // Listeners
   StreamSubscription? _signalingSub;
+  int _signalingGeneration = 0;
+  bool _signalingHadError = false;
+
+  late final OutgoingCallAcceptanceCoordinator _acceptanceCoordinator =
+      Get.isRegistered<OutgoingCallAcceptanceCoordinator>()
+          ? Get.find<OutgoingCallAcceptanceCoordinator>()
+          : Get.put<OutgoingCallAcceptanceCoordinator>(
+              OutgoingCallAcceptanceCoordinator(),
+              permanent: true,
+            );
 
   Future<void> init() async {
+    _acceptanceCoordinator.bindHandler((session, {required String source}) async {
+      if (session is CallSession) {
+        await _executeOutgoingAccepted(session, source: source);
+      }
+    });
     WidgetsBinding.instance.addObserver(this);
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
       windowManager.addListener(this);
@@ -190,6 +209,32 @@ class CallManager extends GetxService
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
       try {
         const channel = MethodChannel('com.example.talkmate_ai/call_intent');
+
+        // Check if user clicked a notification action (Decline or End) while backgrounded
+        final Map<dynamic, dynamic>? pendingAction =
+            await channel.invokeMethod('getPendingCallAction');
+        if (pendingAction != null) {
+          final action = pendingAction['action'] as String?;
+          final callId = pendingAction['callId'] as String?;
+          debugPrint(
+              '📞 CallManager: Pending native call action detected: $action for $callId');
+          if (callId != null && callId.isNotEmpty) {
+            if (action == 'decline') {
+              unawaited(terminateCall(
+                status: CallStatus.rejected,
+                securityContext: callId,
+                reason: 'native_notification_decline',
+              ));
+            } else if (action == 'end') {
+              unawaited(terminateCall(
+                status: CallStatus.ended,
+                securityContext: callId,
+                reason: 'native_notification_end',
+              ));
+            }
+          }
+        }
+
         final Map<dynamic, dynamic>? data =
             await channel.invokeMethod('getCallIntent');
 
@@ -283,14 +328,22 @@ class CallManager extends GetxService
 
   void _startSignaling() {
     _signalingSub?.cancel();
+    _signalingSub = null;
     _shownCalls.clear();
+    _signalingHadError = false;
 
     final userId = _auth.userId;
     if (userId.isEmpty) return;
 
+    final generation = ++_signalingGeneration;
+
     _signalingSub = RetryWhenStream(
       () => _repo.watchUserCalls(userId),
       (error, stackTrace) {
+        if (generation != _signalingGeneration) {
+          return const Stream<void>.empty();
+        }
+        _signalingHadError = true;
         debugPrint('CallManager: Signaling retry due to error: $error');
         if (AppConfig.isStaleSessionError(error)) {
           AppLogger.warning(
@@ -298,23 +351,50 @@ class CallManager extends GetxService
               context: {'error': error.toString()});
           unawaited(_auth.recoverSession());
         }
+        // [PHASE 03.27]: Immediately reconcile active call state from the
+        // authoritative DB instead of leaving outgoing acceptance or remote
+        // termination stranded during the retry backoff window.
+        unawaited(_reconcileActiveCallFromDb(
+          generation,
+          reason: 'signaling_stream_error',
+        ));
         return Stream.value(null).delay(const Duration(seconds: 5));
       },
     ).listen((calls) {
+      if (generation != _signalingGeneration) return;
       if (!AppConfig.globalCallsEnabled) return;
+
+      if (_signalingHadError) {
+        _signalingHadError = false;
+        CallDiagLogger.log(
+          '[CALL_DIAG] CALL_MANAGER_STREAM_RECOVERED: gen=$generation, callCount=${calls.length}',
+        );
+        unawaited(_reconcileActiveCallFromDb(
+          generation,
+          reason: 'signaling_stream_recovered',
+        ));
+      }
 
       for (final call in calls) {
         // [GLOBAL_END_LISTENER]: Mandatory immediate cleanup for terminal statuses
-        if (call.status == CallStatus.ended ||
-            call.status == CallStatus.rejected ||
-            call.status == CallStatus.missed ||
-            call.status == CallStatus.failed) {
+        if (call.status.isTerminal) {
+          _endedCallIds.add(call.id);
+          _acceptanceCoordinator.markTerminal(call.id);
           if (currentSession.value?.id == call.id &&
               callStatus.value != CallStatus.ended) {
+            CallDiagLogger.log(
+                'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] DB_STREAM_TERMINAL | callId: ${call.id} | status: ${call.status.name}');
             debugPrint(
                 '📞 CallManager: TERMINAL STATE detected via DB for ${call.id}. Closing all.');
             unawaited(terminateCall(status: call.status, fromRemote: true));
           }
+          continue;
+        }
+
+        // [RESURRECTION_GUARD]: If this call has already been terminated locally or remotely, ignore late events
+        if (_endedCallIds.contains(call.id)) {
+          CallDiagLogger.log(
+              'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] RESURRECTION_GUARD_HIT | callId: ${call.id} | status: ${call.status.name}');
           continue;
         }
 
@@ -338,7 +418,9 @@ class CallManager extends GetxService
           }
 
           debugPrint('📞 CallManager: Outgoing call ${call.id} ACCEPTED.');
-          handleOutgoingAccepted(call);
+          unawaited(
+            handleOutgoingAccepted(call, source: 'realtime_user_calls'),
+          );
           continue;
         }
 
@@ -355,19 +437,68 @@ class CallManager extends GetxService
         }
       }
     }, onError: (e) {
+      if (generation != _signalingGeneration) return;
       debugPrint('CallManager: Signaling subscription fatal error: $e');
     });
   }
 
+  /// [PHASE 03.27]: Reconciles missed `accepted` or terminal states for the
+  /// currently active call against the authoritative database record after a
+  /// Realtime stream error or recovery.
+  Future<void> _reconcileActiveCallFromDb(
+    int expectedGeneration, {
+    required String reason,
+  }) async {
+    if (expectedGeneration != _signalingGeneration) return;
+    final active = currentSession.value;
+    if (active == null || callStatus.value == CallStatus.ended) return;
+
+    final activeCallId = active.id;
+    try {
+      final latest = await _repo.getById(activeCallId);
+      if (expectedGeneration != _signalingGeneration) return;
+      if (latest == null || currentSession.value?.id != activeCallId) return;
+
+      if (latest.status.isTerminal) {
+        _endedCallIds.add(latest.id);
+        _acceptanceCoordinator.markTerminal(latest.id);
+        if (callStatus.value != CallStatus.ended) {
+          CallDiagLogger.log(
+            '[CALL_DIAG] CALL_MANAGER_DB_RECONCILED: callId=${latest.id}, status=${latest.status.name}, reason=$reason',
+          );
+          await terminateCall(status: latest.status, fromRemote: true);
+        }
+        return;
+      }
+
+      final userId = _auth.userId;
+      if (!isIncoming &&
+          latest.senderId == userId &&
+          (latest.status == CallStatus.accepted ||
+              latest.status == CallStatus.ongoing) &&
+          callStatus.value != CallStatus.ongoing) {
+        CallDiagLogger.log(
+          '[CALL_DIAG] CALL_MANAGER_DB_RECONCILED: callId=${latest.id}, status=${latest.status.name}, reason=$reason',
+        );
+        await handleOutgoingAccepted(latest, source: 'db_reconcile_$reason');
+      }
+    } catch (e) {
+      debugPrint('CallManager: Active call DB reconciliation failed ($reason): $e');
+    }
+  }
+
   void _stopSignaling() {
+    _signalingGeneration++;
     _signalingSub?.cancel();
     _signalingSub = null;
+    _signalingHadError = false;
     _shownCalls.clear();
   }
 
   @override
   void onClose() {
     debugPrint('📞 CallManager: Service onClose (Permanent Cleanup)');
+    _acceptanceCoordinator.unbindHandler();
     WidgetsBinding.instance.removeObserver(this);
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
       windowManager.removeListener(this);
@@ -375,7 +506,7 @@ class CallManager extends GetxService
     unawaited(AppAudioService.instance.stop('call_ringtone.mp3'));
     unawaited(AppAudioService.instance.stop('call_incomming.mp3'));
     unawaited(stopNativeRingtone());
-    _signalingSub?.cancel();
+    _stopSignaling();
     stopTimeoutTimer();
     super.onClose();
   }
@@ -472,7 +603,32 @@ class CallManager extends GetxService
     _startTimeoutTimer(session.id, isIncoming: true);
   }
 
-  Future<void> handleOutgoingAccepted(CallSession session) async {
+  Future<void> handleOutgoingAccepted(
+    CallSession session, {
+    String source = 'realtime_user_calls',
+  }) async {
+    await _acceptanceCoordinator.notifyAccepted(
+      callId: session.id,
+      source: source,
+      session: session,
+    );
+  }
+
+  Future<void> _executeOutgoingAccepted(
+    CallSession session, {
+    required String source,
+  }) async {
+    // Guard against stale call or already-terminal state even if invoked late.
+    if (_endedCallIds.contains(session.id) ||
+        currentSession.value?.id != session.id ||
+        isIncoming ||
+        callStatus.value == CallStatus.ended ||
+        callStatus.value == CallStatus.ongoing) {
+      return;
+    }
+
+    CallDiagLogger.log(
+        'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] OUTGOING_ACCEPTED | callId: ${session.id} | status: ${session.status.name} | source: $source');
     _timeoutTimer?.cancel();
 
     // Update local state
@@ -482,8 +638,11 @@ class CallManager extends GetxService
     // Transition Engine
     _engine.statusRx.value = CommSessionStatus.connecting;
 
-    // Stop Ringback
+    // [PHASE 03.12]: Stop both outgoing ringtone and ringback immediately on acceptance
+    await AppAudioService.instance.stop('call_ringtone.mp3');
     await AppAudioService.instance.stop('call_incomming.mp3');
+    CallDiagLogger.log(
+        '[CALL_DIAG] RINGTONE_STOPPED_ON_ACCEPT | callId: ${session.id} | source: $source');
 
     // [STABILIZATION]: Sync with CommunicationController immediately
     if (Get.isRegistered<CommunicationController>()) {
@@ -522,7 +681,8 @@ class CallManager extends GetxService
 
   void _startTimeoutTimer(String sessionId, {required bool isIncoming}) {
     _timeoutTimer?.cancel();
-    _timeoutTimer = Timer(const Duration(seconds: 45), () async {
+    CallDiagLogger.log('[CALL_DIAG] [${defaultTargetPlatform.name.toUpperCase()}] RINGING_WATCHDOG_ARMED | callId: $sessionId | isIncoming: $isIncoming | duration: 60s');
+    _timeoutTimer = Timer(const Duration(seconds: 60), () async {
       if (currentSession.value?.id == sessionId) {
         final status = callStatus.value;
         final engineStatus = _engine.status;
@@ -532,29 +692,33 @@ class CallManager extends GetxService
             engineStatus != CommSessionStatus.connecting &&
             engineStatus != CommSessionStatus.activeAudio &&
             engineStatus != CommSessionStatus.activeVideo) {
-          debugPrint('CallManager: Call $sessionId timed out (Still Ringing).');
+          debugPrint('CallManager: Call $sessionId timed out (Still Ringing after 60s).');
+          CallDiagLogger.log('[CALL_DIAG] [${defaultTargetPlatform.name.toUpperCase()}] RINGING_WATCHDOG_EXPIRED | callId: $sessionId');
 
           // [SIGNALING_FIX]: Broadcast explicit rejection signal via Realtime
           // This ensures Android receives the call_end event even if DB stream is slow.
           if (Get.isRegistered<CommunicationController>()) {
             Get.find<CommunicationController>()
-                .sendTerminationSignal(sessionId, reason: 'timeout');
+                .sendTerminationSignal(sessionId, reason: 'ringing_timeout_60s');
           }
 
           await updateCallStatus(
               sessionId, isIncoming ? CallStatus.missed : CallStatus.rejected);
-          await terminateCall(reason: 'timeout');
+          await terminateCall(reason: 'ringing_timeout_60s');
         } else {
           debugPrint(
-              'CallManager: Timeout bypassed (Status: ${status.name}, Engine: ${engineStatus.name})');
+              'CallManager: Ringing timeout bypassed (Status: ${status.name}, Engine: ${engineStatus.name})');
         }
       }
     });
   }
 
   void stopTimeoutTimer() {
-    _timeoutTimer?.cancel();
-    _timeoutTimer = null;
+    if (_timeoutTimer != null) {
+      CallDiagLogger.log('[CALL_DIAG] [${defaultTargetPlatform.name.toUpperCase()}] RINGING_WATCHDOG_CANCELLED');
+      _timeoutTimer?.cancel();
+      _timeoutTimer = null;
+    }
   }
 
   void resumeTimeout(String sessionId) {
@@ -612,6 +776,7 @@ class CallManager extends GetxService
       // Update Manager State
       currentSession.value = call;
       callStatus.value = CallStatus.ringing;
+      _acceptanceCoordinator.registerOutgoingCall(sessionId);
 
       // [SOVEREIGN]: Lock resources and start ringing state
       final metadata = CommSessionMetadata(
@@ -669,15 +834,21 @@ class CallManager extends GetxService
     String reason = 'manual',
   }) async {
     final session = currentSession.value;
-    final sessionId = session?.id ?? 'unknown';
+    final sessionId = session?.id ?? securityContext ?? 'unknown';
 
     // [SessionGuard]
     if (securityContext != null &&
         securityContext.isNotEmpty &&
-        securityContext != sessionId) {
+        session != null &&
+        securityContext != session.id) {
       debugPrint(
-          '🛡️ CallManager Guard: Ignoring terminate for mismatch context ($securityContext vs $sessionId)');
+          '🛡️ CallManager Guard: Ignoring terminate for mismatch context ($securityContext vs ${session.id})');
       return;
+    }
+
+    if (sessionId != 'unknown') {
+      _endedCallIds.add(sessionId);
+      _acceptanceCoordinator.markTerminal(sessionId);
     }
 
     // [STATE_GUARD]: Prevent late timeouts from killing active calls
@@ -689,9 +860,24 @@ class CallManager extends GetxService
       return;
     }
 
-    if (_isTerminating) return;
+    // If already terminated and session is null, ensure idempotency
+    if (currentSession.value == null && callStatus.value == CallStatus.ended) {
+      CallDiagLogger.log(
+          'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] TERMINATE_IGNORED_ALREADY_ENDED | callId: $sessionId | reason: $reason');
+      debugPrint(
+          '🛡️ CallManager: terminateCall called on already ended session ($sessionId), idempotent no-op.');
+      return;
+    }
+
+    if (_isTerminating) {
+      CallDiagLogger.log(
+          'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] TERMINATE_IGNORED_IN_PROGRESS | callId: $sessionId | reason: $reason');
+      return;
+    }
     _isTerminating = true;
 
+    CallDiagLogger.log(
+        'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] TERMINATE_ENTERED | callId: $sessionId | status: ${status.name} | remote: $fromRemote | reason: $reason | context: $securityContext');
     debugPrint(
         '📞 CallManager: Global Terminate triggered (Session: $sessionId, Status: $status, Remote: $fromRemote, Reason: $reason)');
 
@@ -708,27 +894,45 @@ class CallManager extends GetxService
     }
 
     // 3. Delegate to CommunicationController for WebRTC & Hardware cleanup
-    if (Get.isRegistered<CommunicationController>()) {
-      final SessionLifecycle ctrl = Get.find<CommunicationController>();
-      // [SYMMETRY_FIX]: Broadcast termination signal to peer if we are the initiator of end
-      if (!fromRemote && sessionId != 'unknown') {
-        Get.find<CommunicationController>().sendTerminationSignal(sessionId);
-      }
-      await ctrl.leaveSession(
-        reason: fromRemote ? 'remote_terminate' : reason,
-        securityContext: sessionId,
-      ); // Blocking cleanup
+    try {
+      if (Get.isRegistered<CommunicationController>()) {
+        final SessionLifecycle ctrl = Get.find<CommunicationController>();
+        // [SYMMETRY_FIX]: Broadcast termination signal to peer if we are the initiator of end
+        if (!fromRemote && sessionId != 'unknown') {
+          Get.find<CommunicationController>()
+              .sendTerminationSignal(sessionId, reason: reason);
+        }
+        await ctrl.leaveSession(
+          reason: fromRemote ? 'remote_terminate' : reason,
+          securityContext: sessionId,
+        ); // Blocking cleanup
 
-      // [FIX]: Ensure audio is stopped even if ctrl.leaveSession threw or took time
-      unawaited(AppAudioService.instance.stopAll());
+        // [FIX]: Ensure audio is stopped even if ctrl.leaveSession threw or took time
+        unawaited(AppAudioService.instance.stopAll());
+      }
+    } catch (e) {
+      debugPrint('CallManager: Error during controller leaveSession: $e');
+    } finally {
+      _isTerminating = false; // Reset lock after all cascades are done
     }
-    _isTerminating = false; // Reset lock after all cascades are done
 
     // 4. Update DB status if it's not already terminal and we didn't get this from remote
+    // [CRITICAL FIX]: Await DB update with error logging so network failures are not masked
     if (sessionId != 'unknown' &&
         !fromRemote &&
         callStatus.value != CallStatus.ended) {
-      unawaited(updateCallStatus(sessionId, status));
+      try {
+        CallDiagLogger.log(
+            'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] DB_UPDATE_STATUS_ATTEMPT | callId: $sessionId | status: ${status.name}');
+        await updateCallStatus(sessionId, status);
+        CallDiagLogger.log(
+            'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] DB_UPDATE_STATUS_SUCCESS | callId: $sessionId | status: ${status.name}');
+      } catch (e) {
+        CallDiagLogger.log(
+            'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] DB_UPDATE_STATUS_ERROR | callId: $sessionId | error: $e');
+        debugPrint(
+            '🚨 CallManager: Failed to update call status to ${status.name} in remote DB: $e');
+      }
     }
 
     // 5. Release Platform Resources
@@ -807,11 +1011,15 @@ class CallManager extends GetxService
     }
 
     if (session == null) {
+      CallDiagLogger.log(
+          'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] ACCEPT_CALL_FAILED_NO_SESSION | callId: $callId');
       debugPrint(
           '🚨 CallManager: acceptCall failed - No active session found.');
       return;
     }
 
+    CallDiagLogger.log(
+        'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] ACCEPT_CALL_START | callId: ${session.id}');
     debugPrint('📞 CallManager: Starting 3-Stage Acceptance Handshake...');
 
     // Stage 1: Stop bells & whistles
@@ -820,7 +1028,11 @@ class CallManager extends GetxService
     stopTimeoutTimer();
 
     // Stage 2: DB Transition to ACCEPTED
+    CallDiagLogger.log(
+        'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] ACCEPT_CALL_DB_UPDATE_ATTEMPT | callId: ${session.id}');
     await updateCallStatus(session.id, CallStatus.accepted);
+    CallDiagLogger.log(
+        'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] ACCEPT_CALL_DB_UPDATE_SUCCESS | callId: ${session.id}');
 
     // Stage 3: Sovereign Media Preparation
     CommunicationController ctrl;

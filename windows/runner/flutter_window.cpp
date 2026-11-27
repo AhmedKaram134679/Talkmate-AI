@@ -7,12 +7,16 @@
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
-FlutterWindow::~FlutterWindow() {}
+FlutterWindow::~FlutterWindow() {
+  DestroyFlutterController();
+}
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
   }
+
+  is_destroying_ = false;
 
   RECT frame = GetClientArea();
 
@@ -39,10 +43,18 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
-void FlutterWindow::OnDestroy() {
+void FlutterWindow::DestroyFlutterController() {
+  is_destroying_ = true;
   if (flutter_controller_) {
-    flutter_controller_ = nullptr;
+    // Move ownership into a local unique_ptr so flutter_controller_ is null
+    // before FlutterDesktopViewControllerDestroy() executes.
+    std::unique_ptr<flutter::FlutterViewController> controller =
+        std::move(flutter_controller_);
   }
+}
+
+void FlutterWindow::OnDestroy() {
+  DestroyFlutterController();
 
   Win32Window::OnDestroy();
 }
@@ -51,8 +63,9 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
-  // Give Flutter, including plugins, an opportunity to handle window messages.
-  if (flutter_controller_) {
+  // Give Flutter, including plugins, an opportunity to handle window messages,
+  // unless controller teardown has already begun.
+  if (!is_destroying_ && flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
                                                       lparam);
@@ -63,7 +76,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (!is_destroying_ && flutter_controller_ &&
+          flutter_controller_->engine()) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

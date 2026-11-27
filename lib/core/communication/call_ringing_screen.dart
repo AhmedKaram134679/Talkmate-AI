@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:talkmate_ai/core/app_brain/assimilation/engine/sovereign_communication_engine.dart';
+import 'package:talkmate_ai/core/utils/call_diag_logger.dart';
 import 'package:talkmate_ai/data/models/call_model.dart';
 import 'package:talkmate_ai/data/models/user_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_user_repository.dart';
@@ -31,6 +33,8 @@ class _CallRingingScreenState extends State<CallRingingScreen> {
   final _engine = SovereignCommunicationEngine.instance;
   final _manager = CallManager.instance;
   final _userRepo = Get.find<IUserRepository>();
+
+  bool _isAccepting = false;
 
   @override
   void initState() {
@@ -83,6 +87,14 @@ class _CallRingingScreenState extends State<CallRingingScreen> {
         canPop: false,
         onPopInvokedWithResult: (didPop, result) async {
           if (didPop) return;
+          CallDiagLogger.log(
+              'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] RINGING_SCREEN_POP_INVOKED | callId: ${widget.callId} | isAccepting: $_isAccepting');
+          // If the user initiated accept and the screen is popping/transitioning, do not terminate
+          if (_isAccepting) {
+            debugPrint(
+                '🔔 RingingScreen: PopScope bypassed because acceptance is in progress');
+            return;
+          }
           await _manager.terminateCall(securityContext: widget.callId);
         },
         child: Container(
@@ -164,7 +176,24 @@ class _CallRingingScreenState extends State<CallRingingScreen> {
             label: l10n.accept,
             color: Colors.green,
             onPressed: () async {
-              await _manager.acceptCall();
+              CallDiagLogger.log(
+                  'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] ACCEPT_BUTTON_PRESSED | callId: ${widget.callId} | isAccepting: $_isAccepting');
+              if (_isAccepting) return;
+              setState(() {
+                _isAccepting = true;
+              });
+              try {
+                await _manager.acceptCall();
+              } catch (e) {
+                CallDiagLogger.log(
+                    'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] ACCEPT_BUTTON_ERROR | callId: ${widget.callId} | error: $e');
+                debugPrint('🚨 RingingScreen: acceptCall threw error: $e');
+                if (mounted) {
+                  setState(() {
+                    _isAccepting = false;
+                  });
+                }
+              }
             },
           ),
         ],
