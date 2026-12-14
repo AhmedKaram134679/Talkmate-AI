@@ -1,5 +1,7 @@
 package com.talkmate.ai
 
+import android.app.Notification
+import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -7,10 +9,10 @@ import android.content.Intent
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingService
 
-class CustomFirebaseMessagingService : FirebaseMessagingService() {
+class CustomFirebaseMessagingService : FlutterFirebaseMessagingService() {
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         val data: Map<String, String> = remoteMessage.data
@@ -20,9 +22,10 @@ class CustomFirebaseMessagingService : FirebaseMessagingService() {
             Log.d("CustomFCM", "Incoming call push detected, launching CallForegroundService")
             startCallServiceWithFallback(data)
         } else {
-            // For standard messages, FCM SDK automatically handles notification payloads
-            // when in background, and flutter_local_notifications handles foreground dispatch
-            Log.d("CustomFCM", "Handled non-call FCM message type: $type")
+            // Delegate non-call FCM messages to FlutterFirebaseMessagingService so
+            // foreground/background Dart handlers continue working normally.
+            Log.d("CustomFCM", "Delegating non-call FCM message type: $type")
+            super.onMessageReceived(remoteMessage)
         }
     }
 
@@ -56,20 +59,40 @@ class CustomFirebaseMessagingService : FirebaseMessagingService() {
     private fun showFallbackIncomingCallNotification(callerName: String, isVideo: Boolean, callId: String, senderId: String) {
         try {
             val fullScreenIntent = Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                data = android.net.Uri.parse("talkmate://call/$callId/open")
                 putExtra("route", "/call_ringing")
                 putExtra("callId", callId)
                 putExtra("otherId", senderId)
+                putExtra("callerName", callerName)
                 putExtra("isIncoming", true)
                 putExtra("isVideo", isVideo)
+                putExtra("action", "open")
             }
 
             val pendingIntent = PendingIntent.getActivity(
-                this, 1001, fullScreenIntent,
+                this,
+                ("fallback_open:$callId").hashCode(),
+                fullScreenIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
             val channelId = "calls_ringing_v1"
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    channelId,
+                    "Incoming Calls",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Incoming call notifications"
+                    setSound(null, null)
+                    enableLights(true)
+                    enableVibration(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                manager.createNotificationChannel(channel)
+            }
             val notification = NotificationCompat.Builder(this, channelId)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle("Incoming Call")
@@ -82,8 +105,8 @@ class CustomFirebaseMessagingService : FirebaseMessagingService() {
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .build()
 
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.notify(2024, notification)
+            RingtoneController.start(this)
         } catch (ex: Exception) {
             Log.e("CustomFCM", "Fallback notification failed: ${ex.message}", ex)
         }

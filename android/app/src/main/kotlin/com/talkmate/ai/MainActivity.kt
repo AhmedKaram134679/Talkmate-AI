@@ -12,71 +12,162 @@ import android.util.Log
 import org.webrtc.AudioTrack
 
 class MainActivity : FlutterActivity() {
+    companion object {
+        @Volatile
+        private var activeCallIntentChannel: MethodChannel? = null
+
+        @Volatile
+        private var activeActivity: MainActivity? = null
+
+        fun notifyPendingCallAction(): Boolean {
+            val activity = activeActivity ?: return false
+            val channel = activeCallIntentChannel ?: return false
+            activity.runOnUiThread {
+                channel.invokeMethod("onPendingCallAction", null)
+            }
+            return true
+        }
+    }
+
     private val CHANNEL = "com.example.talkmate_ai/call_intent"
+    private val MAX_PENDING_CALL_EVENTS = 8
     private var audioRouter: NativeAudioRouter? = null
-    private var pendingCallData: MutableMap<String, Any?>? = null
+    private var callIntentChannel: MethodChannel? = null
+    private val intentLock = Any()
+    private val pendingCallQueue = ArrayDeque<MutableMap<String, Any?>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         audioRouter = NativeAudioRouter(this)
-        
+
         handleIntent(intent)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun extractCallData(intent: Intent?): MutableMap<String, Any?>? {
+        if (intent == null || !intent.hasExtra("callId")) return null
+        val callId = intent.getStringExtra("callId")?.trim()
+        if (callId.isNullOrEmpty()) return null
+
+        val action = intent.getStringExtra("action")?.trim()?.takeIf { it.isNotEmpty() } ?: "open"
+        val data = mutableMapOf<String, Any?>()
+        data["callId"] = callId
+        data["otherId"] = intent.getStringExtra("otherId")?.trim()
+        data["callerName"] = intent.getStringExtra("callerName")
+        data["isIncoming"] = intent.getBooleanExtra("isIncoming", false)
+        data["isVideo"] = intent.getBooleanExtra("isVideo", false)
+        data["route"] = intent.getStringExtra("route")?.takeIf { it.isNotBlank() } ?: "/call_ringing"
+        data["action"] = action
+        data["eventId"] = "$callId:$action"
+        return data
+    }
+
+    private fun clearIntentExtras(targetIntent: Intent?) {
+        targetIntent?.removeExtra("callId")
+        targetIntent?.removeExtra("otherId")
+        targetIntent?.removeExtra("callerName")
+        targetIntent?.removeExtra("isIncoming")
+        targetIntent?.removeExtra("isVideo")
+        targetIntent?.removeExtra("route")
+        targetIntent?.removeExtra("action")
+    }
+
     private fun handleIntent(intent: Intent?) {
-        if (intent == null) return
+        val data = extractCallData(intent) ?: return
 
-        if (intent.hasExtra("callId")) {
-            // Restrict keyguard dismiss and screen-wake strictly to incoming call intents (A4, A9)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                setShowWhenLocked(true)
-                setTurnScreenOn(true)
-                val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-                keyguardManager.requestDismissKeyguard(this, null)
+        // Restrict keyguard dismiss and screen-wake strictly to incoming call intents (A4, A9)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+            val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            keyguardManager.requestDismissKeyguard(this, null)
+        }
+
+        val channelToNotify: MethodChannel?
+        synchronized(intentLock) {
+            val eventId = data["eventId"] as? String
+            if (eventId != null) {
+                pendingCallQueue.removeAll { (it["eventId"] as? String) == eventId }
             }
+            if (pendingCallQueue.size >= MAX_PENDING_CALL_EVENTS) {
+                pendingCallQueue.removeFirst()
+            }
+            pendingCallQueue.addLast(data)
+            channelToNotify = callIntentChannel
+        }
 
-            // Cache call intent data without mutating OS Intent extras (A2, B18)
-            val data = mutableMapOf<String, Any?>()
-            data["callId"] = intent.getStringExtra("callId")
-            data["otherId"] = intent.getStringExtra("otherId")
-            data["isIncoming"] = intent.getBooleanExtra("isIncoming", false)
-            data["isVideo"] = intent.getBooleanExtra("isVideo", false)
-            data["route"] = intent.getStringExtra("route")
-            pendingCallData = data
+        // Notify Flutter (if initialized) to pull pendingCallQueue via getCallIntent.
+        // Events stay retained until Flutter explicitly acknowledges the exact eventId.
+        channelToNotify?.let { channel ->
+            runOnUiThread {
+                channel.invokeMethod("onCallIntent", null)
+            }
         }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        synchronized(intentLock) {
+            callIntentChannel = channel
+            activeCallIntentChannel = channel
+            activeActivity = this
+        }
+
+        channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "getCallIntent" -> {
-                    // Return cached call data if present, or inspect intent
-                    if (pendingCallData != null) {
-                        result.success(pendingCallData)
-                    } else if (intent != null && intent.hasExtra("callId")) {
-                        val data = mutableMapOf<String, Any?>()
-                        data["callId"] = intent.getStringExtra("callId")
-                        data["otherId"] = intent.getStringExtra("otherId")
-                        data["isIncoming"] = intent.getBooleanExtra("isIncoming", false)
-                        data["isVideo"] = intent.getBooleanExtra("isVideo", false)
-                        data["route"] = intent.getStringExtra("route")
-                        pendingCallData = data
-                        result.success(data)
-                    } else {
-                        result.success(null)
+                    val data = synchronized(intentLock) {
+                        if (pendingCallQueue.isEmpty()) {
+                            extractCallData(intent)?.let { extracted ->
+                                pendingCallQueue.addLast(extracted)
+                            }
+                        }
+                        pendingCallQueue.firstOrNull()?.let { HashMap(it) }
                     }
+                    result.success(data)
                 }
                 "clearCallIntent" -> {
-                    pendingCallData = null
-                    intent?.removeExtra("callId")
+                    val ackEventId = call.argument<String>("eventId")?.trim()
+                    synchronized(intentLock) {
+                        if (!ackEventId.isNullOrEmpty()) {
+                            pendingCallQueue.removeAll { (it["eventId"] as? String) == ackEventId }
+                            val currentIntentEventId = extractCallData(intent)?.get("eventId") as? String
+                            if (currentIntentEventId == ackEventId) {
+                                clearIntentExtras(intent)
+                            }
+                        } else {
+                            if (pendingCallQueue.isNotEmpty()) {
+                                pendingCallQueue.removeFirst()
+                            }
+                            clearIntentExtras(intent)
+                        }
+                    }
                     result.success(true)
                 }
                 "getPendingCallAction" -> {
                     val action = CallForegroundService.pendingCallAction
-                    CallForegroundService.pendingCallAction = null
                     result.success(action)
+                }
+                "reportConnectedDeclineResult" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val callId = args?.get("callId")?.toString() ?: ""
+                    val operationId = args?.get("operationId")?.toString() ?: ""
+                    val acknowledge = args?.get("acknowledge") == true
+                    val outcome = args?.get("outcome")?.toString() ?: "unknown"
+                    val accepted = CallForegroundService.reportConnectedDeclineResult(
+                        callId = callId,
+                        operationId = operationId,
+                        acknowledge = acknowledge,
+                        outcome = outcome
+                    )
+                    result.success(accepted)
                 }
                 "stopRingtone" -> {
                     // Legacy support
@@ -135,11 +226,5 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent) // Essential for getCallIntent to see the new extras from notification clicks
-        handleIntent(intent)
     }
 }

@@ -20,6 +20,8 @@ import 'package:talkmate_ai/data/models/call_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_call_repository.dart';
 import 'package:talkmate_ai/data/services/media_services.dart';
 import 'package:talkmate_ai/services/audio/app_audio_service.dart';
+import 'package:talkmate_ai/services/call/background_decline_handler.dart';
+import 'package:talkmate_ai/services/call/call_intent_gate.dart';
 import 'package:talkmate_ai/services/call/foreground_service.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -61,6 +63,10 @@ class CallManager extends GetxService
   int _signalingGeneration = 0;
   bool _signalingHadError = false;
 
+  static const MethodChannel _callIntentChannel =
+      MethodChannel('com.example.talkmate_ai/call_intent');
+  final CallIntentGate _intentGate = CallIntentGate();
+
   late final OutgoingCallAcceptanceCoordinator _acceptanceCoordinator =
       Get.isRegistered<OutgoingCallAcceptanceCoordinator>()
           ? Get.find<OutgoingCallAcceptanceCoordinator>()
@@ -78,6 +84,14 @@ class CallManager extends GetxService
     WidgetsBinding.instance.addObserver(this);
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
       windowManager.addListener(this);
+    }
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      _callIntentChannel.setMethodCallHandler((call) async {
+        if (call.method == 'onCallIntent' ||
+            call.method == 'onPendingCallAction') {
+          unawaited(_checkCallIntent());
+        }
+      });
     }
     _setupAuthListener();
     unawaited(_checkCallIntent());
@@ -206,86 +220,79 @@ class CallManager extends GetxService
   }
 
   Future<void> _checkCallIntent() async {
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      try {
-        const channel = MethodChannel('com.example.talkmate_ai/call_intent');
-
-        // Check if user clicked a notification action (Decline or End) while backgrounded
-        final Map<dynamic, dynamic>? pendingAction =
-            await channel.invokeMethod('getPendingCallAction');
-        if (pendingAction != null) {
-          final action = pendingAction['action'] as String?;
-          final callId = pendingAction['callId'] as String?;
-          debugPrint(
-              '📞 CallManager: Pending native call action detected: $action for $callId');
-          if (callId != null && callId.isNotEmpty) {
-            if (action == 'decline') {
-              unawaited(terminateCall(
-                status: CallStatus.rejected,
-                securityContext: callId,
-                reason: 'native_notification_decline',
-              ));
-            } else if (action == 'end') {
-              unawaited(terminateCall(
-                status: CallStatus.ended,
-                securityContext: callId,
-                reason: 'native_notification_end',
-              ));
-            }
-          }
-        }
-
-        final Map<dynamic, dynamic>? data =
-            await channel.invokeMethod('getCallIntent');
-
-        if (data != null) {
-          debugPrint('📞 CallManager: Intent detected: $data');
-          final callId = data['callId'] as String;
-          final otherId = data['otherId'] as String;
-          final isIncoming = data['isIncoming'] as bool;
-          final isVideo = data['isVideo'] as bool;
-
-          // [Architecture Fix]: Confirmation Ping (Startup Gate)
-          try {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      // Drain up to 8 queued native intents per pass, stopping immediately on
+      // noIntent, skippedInFlight, or transient validationFailed.
+      for (int i = 0; i < 8; i++) {
+        final result = await _intentGate.process(
+          fetchPendingAction: () async =>
+              await _callIntentChannel.invokeMethod<Map<dynamic, dynamic>>(
+            'getPendingCallAction',
+          ),
+          fetchCallIntent: () async =>
+              await _callIntentChannel.invokeMethod<Map<dynamic, dynamic>>(
+            'getCallIntent',
+          ),
+          clearCallIntent: (eventId) async {
+            await _callIntentChannel.invokeMethod('clearCallIntent', {
+              if (eventId != null) 'eventId': eventId,
+            });
+          },
+          fetchCallStatus: (callId) async {
             debugPrint('🛡️ CallManager: Verifying intent for $callId...');
             final call = await _repo.getById(callId);
-            if (call == null ||
-                (call.status != CallStatus.ringing &&
-                    call.status != CallStatus.ongoing &&
-                    call.status != CallStatus.accepted)) {
-              debugPrint(
-                  '🛑 Startup Gate: Ignoring inactive intent for $callId (Status: ${call?.status.name})');
-              return;
-            }
-          } catch (e) {
+            return call?.status;
+          },
+          getActiveCallId: () => currentSession.value?.id,
+          getActiveCallStatus: () => callStatus.value,
+          getCurrentRoute: () => Get.currentRoute,
+          onNavigate: (route, arguments) async {
+            await _safeNavigate(route, arguments: arguments);
+          },
+          onAcceptCall: (callId) async {
             debugPrint(
-                '⚠️ Startup Gate: Validation failed ($e). Proceeding with caution...');
-            return; // Fail safe
-          }
+                '📞 CallManager: Executing native notification Accept for $callId');
+            await acceptCall(callId: callId);
+          },
+          onDeclineCall: (callId) async {
+            debugPrint(
+                '📞 CallManager: Executing native notification Decline for $callId');
+            final outcome = await executeTargetedNotificationDecline(callId);
+            try {
+              await _callIntentChannel.invokeMethod('reportConnectedDeclineResult', {
+                'callId': callId,
+                'operationId': '$callId:decline',
+                'acknowledge': shouldAcknowledgeBackgroundDecline(outcome),
+                'outcome': outcome.name,
+              });
+            } catch (_) {}
+          },
+          onEndCall: (callId) async {
+            debugPrint(
+                '📞 CallManager: Executing native notification End for $callId');
+            unawaited(terminateCall(
+              status: CallStatus.ended,
+              securityContext: callId,
+              reason: 'native_notification_end',
+            ));
+          },
+        );
 
-          final route = data['route'] as String? ?? '/call_ringing';
-
-          // Prevent duplicate navigation if we are already there
-          if (Get.currentRoute == route) return;
-
-          // If the call is already ended in our state but the intent is old, ignore
-          // But if we have no session, we should probably fetch it or trust the intent
-
-          await _safeNavigate(route, arguments: {
-            'callId': callId,
-            'otherId': otherId,
-            'isIncoming': isIncoming,
-            'isVideo': isVideo,
-          });
-
-          // [STAGE A2]: Explicitly clear call intent after consumption
-          try {
-            await channel.invokeMethod('clearCallIntent');
-          } catch (_) {}
+        if (result.outcome != CallIntentOutcome.noIntent &&
+            result.outcome != CallIntentOutcome.skippedInFlight) {
+          debugPrint(
+              '📞 CallManager: Intent gate outcome=${result.outcome.name} callId=${result.callId}');
         }
-      } catch (e) {
-        debugPrint('CallManager: Error checking call intent: $e');
+
+        if (result.outcome == CallIntentOutcome.noIntent ||
+            result.outcome == CallIntentOutcome.skippedInFlight ||
+            result.outcome == CallIntentOutcome.validationFailed) {
+          break;
+        }
       }
+    } catch (e) {
+      debugPrint('CallManager: Error checking call intent: $e');
     }
   }
 
@@ -574,10 +581,10 @@ class CallManager extends GetxService
       isVideo: session.isVideo,
     );
 
-    // [STRICT AUDIO ENFORCEMENT]: Android Native Ringtone is disabled.
-    // We must manually trigger the asset playback here.
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      debugPrint('🎵 CallManager: Enforcing Asset Playback for Android...');
+    // Native RingtoneController (CallForegroundService) owns incoming-call
+    // ringtone playback on Android; only play Dart ringtone on non-Android
+    // platforms when needed.
+    if (CallNotificationManager.shouldPlayDartIncomingRingtone()) {
       await AppAudioService.instance.stopAll();
       unawaited(AppAudioService.instance.play('call_ringtone.mp3', loop: true));
     }
@@ -827,6 +834,68 @@ class CallManager extends GetxService
   }
 
   /// Global end call (Unified entry point)
+  /// Executes a targeted notification Decline for [callId].
+  ///
+  /// When the local session matches [callId], delegates to [terminateCall].
+  /// When there is no active local session (or a different call is active),
+  /// performs a targeted conditional rejection in Supabase without disturbing
+  /// any unrelated active call.
+  Future<BackgroundDeclineOutcome> executeTargetedNotificationDecline(
+    String callId, {
+    BackgroundDeclineExecutor? executor,
+  }) async {
+    final activeId = currentSession.value?.id;
+    if (activeId != null && activeId == callId) {
+      await terminateCall(
+        status: CallStatus.rejected,
+        securityContext: callId,
+        reason: 'native_notification_decline',
+      );
+      return BackgroundDeclineOutcome.confirmedRejected;
+    }
+
+    final resolvedExecutor = executor ??
+        BackgroundDeclineExecutor(
+      getAuthenticatedUserId: () =>
+          Supabase.instance.client.auth.currentUser?.id,
+      conditionalRejectCall: (targetCallId, userId) async {
+        final rows = await Supabase.instance.client
+            .from('calls')
+            .update({
+              'status': 'rejected',
+              'ended_at': DateTime.now().toUtc().toIso8601String(),
+            })
+            .eq('id', targetCallId)
+            .eq('receiver_id', userId)
+            .eq('status', 'ringing')
+            .select('id, status');
+        return List<Map<String, dynamic>>.from(rows);
+      },
+      fetchCallStatus: (targetCallId) async {
+        final row = await Supabase.instance.client
+            .from('calls')
+            .select('status')
+            .eq('id', targetCallId)
+            .maybeSingle();
+        return row?['status'] as String?;
+      },
+    );
+    return resolvedExecutor.execute(callId);
+  }
+
+  /// Cleans up local ringing/notification resources for a stale incoming [callId]
+  /// without disturbing any unrelated active call session.
+  Future<void> cleanupStaleIncomingCall(String callId) async {
+    final activeId = currentSession.value?.id;
+    if (activeId != null && activeId != callId) {
+      return;
+    }
+    unawaited(stopNativeRingtone());
+    unawaited(CallNotificationManager.instance.endAllCalls());
+    unawaited(AppAudioService.instance.stop('call_ringtone.mp3'));
+    stopTimeoutTimer();
+  }
+
   Future<void> terminateCall({
     CallStatus status = CallStatus.ended,
     bool fromRemote = false,
@@ -862,6 +931,9 @@ class CallManager extends GetxService
 
     // If already terminated and session is null, ensure idempotency
     if (currentSession.value == null && callStatus.value == CallStatus.ended) {
+      if (reason == 'manual') {
+        await cleanupStaleIncomingCall(sessionId);
+      }
       CallDiagLogger.log(
           'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] TERMINATE_IGNORED_ALREADY_ENDED | callId: $sessionId | reason: $reason');
       debugPrint(
@@ -999,14 +1071,25 @@ class CallManager extends GetxService
   Future<void> acceptCall({String? callId}) async {
     CallSession? session = currentSession.value;
 
-    // [STABILIZATION]: If session is missing (Android background accept), try to restore it
+    if (session != null && callId != null && session.id != callId) {
+      CallDiagLogger.log(
+          'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] ACCEPT_CALL_IGNORED_SESSION_CONFLICT | requested: $callId | active: ${session.id}');
+      return;
+    }
+
+    // [STABILIZATION]: If session is missing (Android background/foreground accept), try to restore it
     if (session == null && callId != null) {
       debugPrint(
           '📞 CallManager: [RESTORE] Fetching call $callId for acceptance...');
-      session = await _repo.getById(callId);
-      if (session != null) {
+      final restored = await _repo.getById(callId);
+      if (restored != null && !restored.status.isTerminal) {
+        session = restored;
         currentSession.value = session;
         callStatus.value = CallStatus.ringing;
+      } else if (restored != null && restored.status.isTerminal) {
+        CallDiagLogger.log(
+            'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] ACCEPT_CALL_IGNORED_TERMINAL | callId: $callId | status: ${restored.status.name}');
+        return;
       }
     }
 

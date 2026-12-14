@@ -197,6 +197,18 @@ if (vapidPublicKey && vapidPrivateKey) {
   webpush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
 }
 
+export function resolveCallerDisplayName(
+  sender?: { full_name?: unknown; username?: unknown } | null,
+): string {
+  const fullName = typeof sender?.full_name === "string" ? sender.full_name.trim() : "";
+  if (fullName.length > 0) return fullName;
+
+  const username = typeof sender?.username === "string" ? sender.username.trim() : "";
+  if (username.length > 0) return username;
+
+  return "TalkMate User";
+}
+
 // --- HELPERS ---
 function isInDND(currentMin: number, startStr: string, endStr: string): boolean {
   const [sH, sM] = startStr.split(':').map(Number);
@@ -1109,9 +1121,19 @@ export async function handlePushRequest(
 
       if (!receiverId || !finalSenderId) return new Response(JSON.stringify({ error: "Missing receiver_id or caller_id in call record", payload }), { status: 400 });
 
-      // 1. Fetch Sender Name
-      const { data: sender } = await supabaseAdmin.from("profiles").select("display_name, username").eq("id", finalSenderId).single();
-      const callerName = sender?.display_name || sender?.username || "TalkMate User";
+      // 1. Fetch Sender Name (public.profiles uses full_name / username, not display_name)
+      const { data: sender, error: senderError } = await supabaseAdmin
+        .from("profiles")
+        .select("full_name, username")
+        .eq("id", finalSenderId)
+        .single();
+      if (senderError) {
+        StructuredLogger.warn("Caller profile lookup failed", {
+          sender: StructuredLogger.safeId(String(finalSenderId)),
+          code: senderError.code,
+        });
+      }
+      const callerName = resolveCallerDisplayName(sender);
 
       // 2. Fetch Recipient Device
       const { data: devices } = await supabaseAdmin.from("user_devices").select("*").eq("user_id", receiverId).eq("is_active", true);

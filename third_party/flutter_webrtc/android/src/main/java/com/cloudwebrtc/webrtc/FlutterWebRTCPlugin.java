@@ -112,6 +112,7 @@ public class FlutterWebRTCPlugin implements FlutterPlugin, ActivityAware, EventC
 
     private void startListening(final Context context, BinaryMessenger messenger,
                                 TextureRegistry textureRegistry) {
+        NativeDiagFileSink.init(context);
         AudioSwitchManager.instance = new AudioSwitchManager(context);
         methodCallHandler = new MethodCallHandlerImpl(context, messenger, textureRegistry);
         methodChannel = new MethodChannel(messenger, "FlutterWebRTC.Method");
@@ -136,6 +137,7 @@ public class FlutterWebRTCPlugin implements FlutterPlugin, ActivityAware, EventC
             Log.d(TAG, "Stopping the audio manager...");
             AudioSwitchManager.instance.stop();
         }
+        NativeDiagFileSink.shutdown(500);
     }
 
     @Override

@@ -606,6 +606,16 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         break;
       }
       case "createVideoRenderer": {
+        final String jbr39OpId = "jbr39-nat-" + System.nanoTime();
+        final long jbr39Tid = Thread.currentThread().getId();
+        Log.i("JBR39_NATIVE_RENDERER",
+            "event=JBR39_NATIVE_MC_ENTER method=createVideoRenderer op_id=" + jbr39OpId
+                + " renders_size=" + renders.size() + " thread_id=" + jbr39Tid);
+        NativeDiagFileSink.emit(
+            "JBR39_NATIVE_MC_ENTER", null, jbr39OpId, null, null, -1,
+            "system", "video",
+            "{\"method\":\"createVideoRenderer\",\"renders_size\":" + renders.size()
+                + ",\"thread_id\":" + jbr39Tid + "}");
         TextureRegistry.SurfaceProducer producer = textures.createSurfaceProducer();
         FlutterRTCVideoRenderer render = new FlutterRTCVideoRenderer(producer);
         renders.put(producer.id(), render);
@@ -619,39 +629,180 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         render.setEventChannel(eventChannel);
         render.setId((int) producer.id());
 
+        Log.i("JBR39_NATIVE_RENDERER",
+            "event=JBR39_NATIVE_RENDERER_CREATED op_id=" + jbr39OpId
+                + " texture_id=" + producer.id() + " renders_size=" + renders.size()
+                + " thread_id=" + jbr39Tid);
+        NativeDiagFileSink.emit(
+            "JBR39_NATIVE_RENDERER_CREATED", null, jbr39OpId, null, null, (int) producer.id(),
+            "system", "video",
+            "{\"renders_size\":" + renders.size() + ",\"thread_id\":" + jbr39Tid + "}");
+
         ConstraintsMap params = new ConstraintsMap();
         params.putInt("textureId", (int) producer.id());
         result.success(params.toMap());
         break;
       }
       case "videoRendererDispose": {
+        final String jbr39OpId = "jbr39-nat-" + System.nanoTime();
+        final long jbr39Tid = Thread.currentThread().getId();
+        final Object rawTexArg = call.argument("textureId");
+        final boolean texIsNull = (rawTexArg == null);
+        final String texType = texIsNull ? "null" : rawTexArg.getClass().getSimpleName();
+        final int texParsed = (rawTexArg instanceof Number) ? ((Number) rawTexArg).intValue() : -1;
+        final boolean hasKey = (!texIsNull && rawTexArg instanceof Number && renders.indexOfKey(texParsed) >= 0);
+        Log.i("JBR39_NATIVE_RENDERER",
+            "event=JBR39_NATIVE_MC_ENTER method=videoRendererDispose op_id=" + jbr39OpId
+                + " raw_texture_id=" + rawTexArg + " arg_is_null=" + texIsNull
+                + " arg_type=" + texType + " renders_size=" + renders.size()
+                + " map_contains_key=" + hasKey + " thread_id=" + jbr39Tid);
+        NativeDiagFileSink.emit(
+            "JBR39_NATIVE_MC_ENTER", null, jbr39OpId, null, null, texParsed,
+            "system", "video",
+            "{\"method\":\"videoRendererDispose\",\"arg_is_null\":" + texIsNull
+                + ",\"arg_type\":\"" + texType + "\",\"renders_size\":" + renders.size()
+                + ",\"map_contains_key\":" + hasKey + ",\"thread_id\":" + jbr39Tid + "}");
         int textureId = call.argument("textureId");
         FlutterRTCVideoRenderer render = renders.get(textureId);
         if (render == null) {
+          Log.i("JBR39_NATIVE_RENDERER",
+              "event=JBR39_NATIVE_EARLY_RETURN method=videoRendererDispose op_id=" + jbr39OpId
+                  + " texture_id=" + textureId + " reason=renderer_not_found");
+          NativeDiagFileSink.emit(
+              "JBR39_NATIVE_EARLY_RETURN", null, jbr39OpId, null, null, textureId,
+              "system", "video",
+              "{\"method\":\"videoRendererDispose\",\"reason\":\"renderer_not_found\"}");
           resultError("videoRendererDispose", "render [" + textureId + "] not found !", result);
           return;
         }
         render.Dispose();
         renders.delete(textureId);
+        Log.i("JBR39_NATIVE_RENDERER",
+            "event=JBR39_NATIVE_RENDERER_DISPOSED op_id=" + jbr39OpId
+                + " texture_id=" + textureId + " renders_size=" + renders.size());
+        NativeDiagFileSink.emit(
+            "JBR39_NATIVE_RENDERER_DISPOSED", null, jbr39OpId, null, null, textureId,
+            "system", "video",
+            "{\"renders_size\":" + renders.size() + "}");
         result.success(null);
         break;
       }
       case "videoRendererSetSrcObject": {
+        final long jbr37Seq = System.nanoTime();
+        final String diagOpId = "jbr37-" + jbr37Seq;
+        final long jbr39Tid = Thread.currentThread().getId();
+        final Object rawTexArg = call.argument("textureId");
+        final boolean texIsNull = (rawTexArg == null);
+        final String texType = texIsNull ? "null" : rawTexArg.getClass().getSimpleName();
+        final int texParsed = (rawTexArg instanceof Number) ? ((Number) rawTexArg).intValue() : -1;
+        final boolean hasKey = (!texIsNull && rawTexArg instanceof Number && renders.indexOfKey(texParsed) >= 0);
+        final String rawStreamId = call.argument("streamId");
+        final String rawOwnerTag = call.argument("ownerTag");
+        Log.i("JBR39_NATIVE_RENDERER",
+            "event=JBR39_NATIVE_MC_ENTER method=videoRendererSetSrcObject op_id=" + diagOpId
+                + " raw_texture_id=" + rawTexArg + " arg_is_null=" + texIsNull
+                + " arg_type=" + texType + " stream_id=" + rawStreamId
+                + " owner_tag=" + rawOwnerTag + " renders_size=" + renders.size()
+                + " map_contains_key=" + hasKey + " thread_id=" + jbr39Tid);
+        NativeDiagFileSink.emit(
+            "JBR39_NATIVE_MC_ENTER", null, diagOpId, null, null, texParsed,
+            "recv", "video",
+            "{\"method\":\"videoRendererSetSrcObject\",\"arg_is_null\":" + texIsNull
+                + ",\"arg_type\":\"" + texType
+                + "\",\"stream_id\":\"" + NativeDiagFileSink.escapeJson(rawStreamId)
+                + "\",\"owner_tag\":\"" + NativeDiagFileSink.escapeJson(rawOwnerTag)
+                + "\",\"renders_size\":" + renders.size()
+                + ",\"map_contains_key\":" + hasKey + ",\"thread_id\":" + jbr39Tid + "}");
         int textureId = call.argument("textureId");
         String streamId = call.argument("streamId");
         String ownerTag = call.argument("ownerTag");
         String trackId = call.argument("trackId");
         FlutterRTCVideoRenderer render = renders.get(textureId);
         if (render == null) {
+          Log.i("JBR37_NATIVE_VIDEO_BINDING",
+              "event=JBR37_SET_SRC_OBJECT_LOOKUP op_id=" + diagOpId
+                  + " texture_id=" + textureId + " renderer_found=false stream_id=" + streamId
+                  + " owner_tag=" + ownerTag);
+          NativeDiagFileSink.emit(
+              "JBR39_NATIVE_EARLY_RETURN", null, diagOpId, null, null, textureId,
+              "recv", "video",
+              "{\"method\":\"videoRendererSetSrcObject\",\"reason\":\"renderer_not_found\",\"stream_id\":\""
+                  + NativeDiagFileSink.escapeJson(streamId) + "\"}");
           resultError("videoRendererSetSrcObject", "render [" + textureId + "] not found !", result);
           return;
         }
         MediaStream stream = null;
-        if (ownerTag.equals("local")) {
+        String lookupPath;
+        String peerConnectionId = "unavailable";
+        if (ownerTag != null && ownerTag.equals("local")) {
+          lookupPath = "localStreams";
           stream = localStreams.get(streamId);
         } else {
-          stream = getStreamForId(streamId, ownerTag);
+          lookupPath = "getStreamForId";
+          if (ownerTag != null && !ownerTag.isEmpty() && mPeerConnectionObservers.containsKey(ownerTag)) {
+            peerConnectionId = ownerTag;
+          }
+          stream = getStreamForId(streamId, ownerTag != null ? ownerTag : "");
         }
+        final boolean streamFound = (stream != null);
+        final String resolvedStreamId = streamFound ? stream.getId() : "unavailable";
+        final String trackCountStr;
+        final StringBuilder trackIdsSb = new StringBuilder();
+        final StringBuilder trackStatesSb = new StringBuilder();
+        final StringBuilder trackEnabledSb = new StringBuilder();
+        if (!streamFound) {
+          trackCountStr = "unavailable";
+          trackIdsSb.append("unavailable");
+          trackStatesSb.append("unavailable");
+          trackEnabledSb.append("unavailable");
+        } else {
+          List<VideoTrack> vts = stream.videoTracks;
+          int vCount = (vts != null) ? vts.size() : 0;
+          trackCountStr = String.valueOf(vCount);
+          trackIdsSb.append('[');
+          trackStatesSb.append('[');
+          trackEnabledSb.append('[');
+          if (vts != null) {
+            for (int i = 0; i < vts.size(); i++) {
+              VideoTrack vt = vts.get(i);
+              if (i > 0) {
+                trackIdsSb.append(',');
+                trackStatesSb.append(',');
+                trackEnabledSb.append(',');
+              }
+              trackIdsSb.append(vt != null ? vt.id() : "null");
+              trackStatesSb.append(vt != null && vt.state() != null ? vt.state().name() : "unavailable");
+              trackEnabledSb.append(vt != null ? String.valueOf(vt.enabled()) : "unavailable");
+            }
+          }
+          trackIdsSb.append(']');
+          trackStatesSb.append(']');
+          trackEnabledSb.append(']');
+        }
+        Log.i("JBR37_NATIVE_VIDEO_BINDING",
+            "event=JBR37_SET_SRC_OBJECT_LOOKUP op_id=" + diagOpId
+                + " texture_id=" + textureId + " renderer_found=true"
+                + " stream_id=" + streamId + " owner_tag=" + ownerTag
+                + " pc_id=" + peerConnectionId + " lookup_path=" + lookupPath
+                + " stream_found=" + streamFound + " resolved_stream_id=" + resolvedStreamId
+                + " video_track_count=" + trackCountStr
+                + " video_track_ids=" + trackIdsSb
+                + " video_track_states=" + trackStatesSb
+                + " video_track_enabled=" + trackEnabledSb);
+        NativeDiagFileSink.emit(
+            "JBR37_SET_SRC_OBJECT_LOOKUP", null, diagOpId, null, null, textureId,
+            "recv", "video",
+            "{\"op_id\":\"" + diagOpId + "\",\"stream_id\":\"" + NativeDiagFileSink.escapeJson(streamId)
+                + "\",\"owner_tag\":\"" + NativeDiagFileSink.escapeJson(ownerTag)
+                + "\",\"pc_id\":\"" + NativeDiagFileSink.escapeJson(peerConnectionId)
+                + "\",\"lookup_path\":\"" + lookupPath
+                + "\",\"stream_found\":" + streamFound
+                + ",\"resolved_stream_id\":\"" + NativeDiagFileSink.escapeJson(resolvedStreamId)
+                + "\",\"video_track_count\":\"" + trackCountStr
+                + "\",\"video_track_ids\":\"" + NativeDiagFileSink.escapeJson(trackIdsSb.toString())
+                + "\",\"video_track_states\":\"" + NativeDiagFileSink.escapeJson(trackStatesSb.toString())
+                + "\",\"video_track_enabled\":\"" + NativeDiagFileSink.escapeJson(trackEnabledSb.toString()) + "\"}");
+        render.setDiagOpId(diagOpId);
         if (trackId != null && !trackId.equals("0")){
           render.setStream(stream, trackId, ownerTag);
         } else {

@@ -13,6 +13,7 @@ import 'package:talkmate_ai/core/communication/communication_controller.dart';
 import 'package:talkmate_ai/core/communication/communication_session.dart';
 import 'package:talkmate_ai/core/feedback/beta_conclusion_sheet.dart';
 import 'package:talkmate_ai/core/governance/beta_feature_flags_service.dart';
+import 'package:talkmate_ai/core/utils/call_diag_logger.dart';
 import 'package:talkmate_ai/localization/app_localizations.dart';
 
 class CommunicationLiveScreen extends GetView<CommunicationController> {
@@ -1198,12 +1199,14 @@ class _ParticipantTile extends GetView<CommunicationController> {
       Widget videoWidget;
 
       if (participant.isLocal) {
-        if (controller.isCameraOn.value) {
+        final rev = controller.localPreviewRevision.value;
+        if (controller.isCameraOn.value &&
+            controller.localRenderer.renderVideo) {
           videoWidget = webrtc.RTCVideoView(
             controller.localRenderer,
             objectFit: webrtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
             mirror: true,
-            key: const ValueKey('local_video'),
+            key: ValueKey('local_video_${controller.localRenderer.textureId}_$rev'),
           );
         } else {
           return const SizedBox.shrink();
@@ -1256,14 +1259,24 @@ class _LocalPreview extends GetView<CommunicationController> {
   @override
   Widget build(BuildContext context) {
     return Obx(() {
-      if (!controller.isCameraOn.value || controller.isEnding.value) {
+      final rev = controller.localPreviewRevision.value;
+      if (!controller.isCameraOn.value ||
+          controller.isEnding.value ||
+          !controller.localRenderer.renderVideo) {
         return const SizedBox.shrink();
       }
+      final texId = controller.localRenderer.textureId;
+      CallDiagLogger.log(
+        '[CALL_DIAG] WINDOWS_LOCAL_PREVIEW_WIDGET_MOUNTED: callId=${controller.sessionId.value}, texture_id=$texId, render_video=${controller.localRenderer.renderVideo}, rev=$rev',
+      );
       return ClipRRect(
         borderRadius: BorderRadius.circular(12),
-        child: webrtc.RTCVideoView(controller.localRenderer,
-            objectFit: webrtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-            mirror: true),
+        child: webrtc.RTCVideoView(
+          controller.localRenderer,
+          key: ValueKey('local_preview_${texId}_$rev'),
+          objectFit: webrtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+          mirror: true,
+        ),
       );
     });
   }
@@ -1287,12 +1300,41 @@ class PointerEventsNone extends StatelessWidget {
 
 class _RemoteVideoState extends State<_RemoteVideo> {
   final _renderer = webrtc.RTCVideoRenderer();
+  int _lastWidth = 0;
+  int _lastHeight = 0;
+
   @override
   void initState() {
     super.initState();
+    final rendererId = _renderer.hashCode.toRadixString(16);
+    CallDiagLogger.log('[CALL_DIAG] REMOTE_RENDERER_INIT: rendererId=$rendererId');
+    _renderer.onResize = () {
+      final w = _renderer.videoWidth;
+      final h = _renderer.videoHeight;
+      if (w != _lastWidth || h != _lastHeight) {
+        _lastWidth = w;
+        _lastHeight = h;
+        CallDiagLogger.log(
+            '[CALL_DIAG] REMOTE_RENDERER_DIMENSIONS_CHANGED: rendererId=$rendererId, streamId=${widget.stream.id}, width=$w, height=$h');
+      }
+    };
+    CallDiagLogger.log(
+        '[CALL_DIAG] REMOTE_RENDERER_INIT_START: rendererId=$rendererId, streamId=${widget.stream.id}, streamObjectIdentity=${identityHashCode(widget.stream)}');
     _renderer.initialize().then((_) {
       if (!mounted) return;
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_RENDERER_INIT_DONE: rendererId=$rendererId, streamId=${widget.stream.id}, streamObjectIdentity=${identityHashCode(widget.stream)}');
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_RENDERER_SRC_OBJECT_ASSIGN_START: rendererId=$rendererId, streamId=${widget.stream.id}, streamObjectIdentity=${identityHashCode(widget.stream)}, videoTrackCount=${widget.stream.getVideoTracks().length}, audioTrackCount=${widget.stream.getAudioTracks().length}, assignmentReason=initialization');
       _renderer.srcObject = widget.stream;
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_RENDERER_SRC_OBJECT_ASSIGN_DONE: rendererId=$rendererId, streamId=${widget.stream.id}, streamObjectIdentity=${identityHashCode(widget.stream)}, videoTrackCount=${widget.stream.getVideoTracks().length}');
+      final videoTracks = widget.stream
+          .getVideoTracks()
+          .map((t) => '${t.id}:${t.enabled}')
+          .join(',');
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_RENDERER_SRC_OBJECT_ATTACHED: rendererId=$rendererId, streamId=${widget.stream.id}, videoTracks=${videoTracks.isEmpty ? 'none' : videoTracks}');
       setState(() {});
     });
   }
@@ -1300,14 +1342,37 @@ class _RemoteVideoState extends State<_RemoteVideo> {
   @override
   void didUpdateWidget(_RemoteVideo oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final rendererId = _renderer.hashCode.toRadixString(16);
+    CallDiagLogger.log(
+        '[CALL_DIAG] REMOTE_RENDERER_WIDGET_UPDATE: rendererId=$rendererId, oldStreamId=${oldWidget.stream.id}, newStreamId=${widget.stream.id}, oldStreamObjectIdentity=${identityHashCode(oldWidget.stream)}, newStreamObjectIdentity=${identityHashCode(widget.stream)}, oldObservedVideoTrackCount=${oldWidget.stream.getVideoTracks().length}, newObservedVideoTrackCount=${widget.stream.getVideoTracks().length}');
     if (oldWidget.stream.id != widget.stream.id) {
       debugPrint('📺 [UI] Remote Stream updated: ${widget.stream.id}');
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_RENDERER_SRC_OBJECT_ASSIGN_START: rendererId=$rendererId, streamId=${widget.stream.id}, streamObjectIdentity=${identityHashCode(widget.stream)}, videoTrackCount=${widget.stream.getVideoTracks().length}, audioTrackCount=${widget.stream.getAudioTracks().length}, assignmentReason=stream_id_changed');
       _renderer.srcObject = widget.stream;
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_RENDERER_SRC_OBJECT_ASSIGN_DONE: rendererId=$rendererId, streamId=${widget.stream.id}, streamObjectIdentity=${identityHashCode(widget.stream)}, videoTrackCount=${widget.stream.getVideoTracks().length}');
+      final videoTracks = widget.stream
+          .getVideoTracks()
+          .map((t) => '${t.id}:${t.enabled}')
+          .join(',');
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_RENDERER_SRC_OBJECT_REPLACED: rendererId=$rendererId, oldStreamId=${oldWidget.stream.id}, newStreamId=${widget.stream.id}, videoTracks=${videoTracks.isEmpty ? 'none' : videoTracks}');
+    } else {
+      final skipReason = identical(oldWidget.stream, widget.stream)
+          ? 'same_stream_object'
+          : 'same_stream_id_different_object';
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_RENDERER_SRC_OBJECT_ASSIGN_SKIPPED: rendererId=$rendererId, oldStreamId=${oldWidget.stream.id}, newStreamId=${widget.stream.id}, oldStreamObjectIdentity=${identityHashCode(oldWidget.stream)}, newStreamObjectIdentity=${identityHashCode(widget.stream)}, skipReason=$skipReason');
     }
   }
 
   @override
   void dispose() {
+    _renderer.onResize = null;
+    final rendererId = _renderer.hashCode.toRadixString(16);
+    CallDiagLogger.log(
+        '[CALL_DIAG] REMOTE_RENDERER_DISPOSE: rendererId=$rendererId, streamId=${widget.stream.id}');
     _renderer.dispose();
     super.dispose();
   }

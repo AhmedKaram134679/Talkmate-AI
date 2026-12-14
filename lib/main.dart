@@ -38,6 +38,8 @@ import 'package:talkmate_ai/screens/settings_screen.dart';
 import 'package:talkmate_ai/services/observability/performance_tracker.dart';
 import 'package:talkmate_ai/services/platform/deep_link_queue.dart';
 import 'package:talkmate_ai/utils/deep_link_logger.dart';
+export 'package:talkmate_ai/services/call/background_decline_handler.dart'
+    show backgroundDeclineMain;
 
 // Entry Point
 void main() async {
@@ -180,11 +182,18 @@ class TalkMateApp extends StatelessWidget {
               final args = rawArgs is Map
                   ? Map<String, dynamic>.from(rawArgs)
                   : <String, dynamic>{};
+              final callId = (args['callId'] as String?)?.trim() ?? '';
+              final otherId = (args['otherId'] as String?)?.trim() ?? '';
+              if (callId.isEmpty || otherId.isEmpty) {
+                debugPrint(
+                    '⚠️ Route /call_ringing missing required call arguments; falling back to MainTabScreen.');
+                return const MainTabScreen();
+              }
               return CallRingingScreen(
-                callId: args['callId'],
-                otherId: args['otherId'],
-                isIncoming: args['isIncoming'],
-                isVideo: args['isVideo'] ?? false,
+                callId: callId,
+                otherId: otherId,
+                isIncoming: args['isIncoming'] == true,
+                isVideo: args['isVideo'] == true,
               );
             },
           ),

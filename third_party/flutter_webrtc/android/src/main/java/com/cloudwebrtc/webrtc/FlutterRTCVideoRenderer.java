@@ -26,8 +26,26 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
     private MediaStream mediaStream;
 
     private String ownerTag;
+    private volatile String diagOpId = "none";
+
+    public void setDiagOpId(String opId) {
+        this.diagOpId = opId != null ? opId : "none";
+    }
 
     public void Dispose() {
+        String safeTrackId = null;
+        if (videoTrack != null) {
+            try {
+                safeTrackId = videoTrack.id();
+            } catch (IllegalStateException ignored) {
+                safeTrackId = "disposed";
+            }
+        }
+        Log.i(TAG, "[CALL_DIAG] NATIVE_RENDERER_DISPOSE_STARTED: platform=android, texture_id=" + id);
+        NativeDiagFileSink.emit(
+            "NATIVE_RENDERER_DISPOSE_STARTED", null, null,
+            safeTrackId, null, id,
+            "system", "video", "{}");
         //destroy
         if (surfaceTextureRenderer != null) {
             surfaceTextureRenderer.release();
@@ -37,6 +55,7 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
 
         eventSink = null;
         producer.release();
+        NativeDiagFileSink.flush(200);
     }
 
     /**
@@ -52,6 +71,11 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
 
             @Override
             public void onFirstFrameRendered() {
+                Log.i(TAG, "[CALL_DIAG] NATIVE_TEXTURE_FRAME_NOTIFICATION: platform=android, texture_id=" + id + ", event=didFirstFrameRendered");
+                NativeDiagFileSink.emit(
+                    "NATIVE_TEXTURE_FRAME_NOTIFICATION", null, null,
+                    videoTrack != null ? videoTrack.id() : null, null, id,
+                    "recv", "video", "{\"event\":\"didFirstFrameRendered\"}");
                 ConstraintsMap params = new ConstraintsMap();
                 params.putString("event", "didFirstFrameRendered");
                 params.putInt("id", id);
@@ -134,7 +158,20 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
      * resources (if rendering is in progress).
      */
     private void removeRendererFromVideoTrack() {
+        final String removedTrackId = videoTrack != null ? videoTrack.id() : "null";
+        Log.i("JBR39_NATIVE_RENDERER",
+            "event=JBR39_REMOVE_SINK_ENTER op_id=" + diagOpId + " texture_id=" + id
+                + " track_id=" + removedTrackId);
+        NativeDiagFileSink.emit(
+            "JBR39_REMOVE_SINK_ENTER", null, diagOpId, removedTrackId, null, id,
+            "recv", "video", "{\"op_id\":\"" + diagOpId + "\"}");
         videoTrack.removeSink(surfaceTextureRenderer);
+        Log.i("JBR39_NATIVE_RENDERER",
+            "event=JBR39_REMOVE_SINK_DONE op_id=" + diagOpId + " texture_id=" + id
+                + " track_id=" + removedTrackId);
+        NativeDiagFileSink.emit(
+            "JBR39_REMOVE_SINK_DONE", null, diagOpId, removedTrackId, null, id,
+            "recv", "video", "{\"op_id\":\"" + diagOpId + "\"}");
     }
 
     /**
@@ -149,13 +186,23 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
         VideoTrack videoTrack;
         this.mediaStream = mediaStream;
         this.ownerTag = ownerTag;
+        int vtCount = -1;
         if (mediaStream == null) {
             videoTrack = null;
         } else {
             List<VideoTrack> videoTracks = mediaStream.videoTracks;
-
-            videoTrack = videoTracks.isEmpty() ? null : videoTracks.get(0);
+            vtCount = videoTracks != null ? videoTracks.size() : 0;
+            videoTrack = (videoTracks == null || videoTracks.isEmpty()) ? null : videoTracks.get(0);
         }
+        Log.i("JBR37_NATIVE_VIDEO_BINDING",
+            "event=JBR37_SET_STREAM_ENTERED op_id=" + diagOpId + " texture_id=" + id
+                + " stream_found=" + (mediaStream != null) + " video_track_count=" + vtCount
+                + " selected_track_id=" + (videoTrack != null ? videoTrack.id() : "null"));
+        NativeDiagFileSink.emit(
+            "JBR37_SET_STREAM_ENTERED", null, diagOpId, videoTrack != null ? videoTrack.id() : null, null, id,
+            "recv", "video",
+            "{\"op_id\":\"" + diagOpId + "\",\"stream_found\":" + (mediaStream != null)
+                + ",\"video_track_count\":" + vtCount + "}");
 
         setVideoTrack(videoTrack);
     }
@@ -198,6 +245,15 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
      */
     public void setVideoTrack(VideoTrack videoTrack) {
         VideoTrack oldValue = this.videoTrack;
+        Log.i("JBR37_NATIVE_VIDEO_BINDING",
+            "event=JBR37_SET_VIDEO_TRACK_ENTERED op_id=" + diagOpId + " texture_id=" + id
+                + " old_track_id=" + (oldValue != null ? oldValue.id() : "null")
+                + " new_track_id=" + (videoTrack != null ? videoTrack.id() : "null")
+                + " same_ref=" + (oldValue == videoTrack));
+        NativeDiagFileSink.emit(
+            "JBR37_SET_VIDEO_TRACK_ENTERED", null, diagOpId, videoTrack != null ? videoTrack.id() : null, null, id,
+            "recv", "video",
+            "{\"op_id\":\"" + diagOpId + "\",\"same_ref\":" + (oldValue == videoTrack) + "}");
 
         if (oldValue != videoTrack) {
             if (oldValue != null) {
@@ -205,16 +261,37 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
             }
 
             this.videoTrack = videoTrack;
+            if (surfaceTextureRenderer != null) {
+                surfaceTextureRenderer.setDiagContext(id, videoTrack != null ? videoTrack.id() : "null");
+            }
 
             if (videoTrack != null) {
                 try {
                     Log.w(TAG, "FlutterRTCVideoRenderer.setVideoTrack, set video track to " + videoTrack.id());
+                    Log.i(TAG, "[CALL_DIAG] NATIVE_VIDEO_SINK_ATTACHED: platform=android, texture_id=" + id + ", track_id=" + videoTrack.id());
+                    NativeDiagFileSink.emit(
+                        "NATIVE_VIDEO_SINK_ATTACHED", null, null,
+                        videoTrack.id(), null, id,
+                        "recv", "video", "{}");
                     tryAddRendererToVideoTrack();
                 } catch (Exception e) {
                     Log.e(TAG, "tryAddRendererToVideoTrack " + e);
+                    Log.e("JBR39_NATIVE_RENDERER",
+                        "event=JBR39_ADD_SINK_FAILED op_id=" + diagOpId + " texture_id=" + id
+                            + " track_id=" + videoTrack.id() + " error=" + e);
+                    NativeDiagFileSink.emit(
+                        "JBR39_ADD_SINK_FAILED", null, diagOpId, videoTrack.id(), null, id,
+                        "recv", "video",
+                        "{\"op_id\":\"" + diagOpId + "\",\"error\":\""
+                            + NativeDiagFileSink.escapeJson(e.toString()) + "\"}");
                 }
             } else {
                 Log.w(TAG, "FlutterRTCVideoRenderer.setVideoTrack, set video track to null");
+                Log.i(TAG, "[CALL_DIAG] NATIVE_VIDEO_SINK_DETACHED: platform=android, texture_id=" + id);
+                NativeDiagFileSink.emit(
+                    "NATIVE_VIDEO_SINK_DETACHED", null, null,
+                    oldValue != null ? oldValue.id() : null, null, id,
+                    "recv", "video", "{}");
             }
         }
     }
@@ -240,6 +317,12 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
             surfaceTextureRenderer.surfaceCreated(producer);
 
             videoTrack.addSink(surfaceTextureRenderer);
+            Log.i("JBR37_NATIVE_VIDEO_BINDING",
+                "event=JBR37_ADD_SINK_COMPLETED op_id=" + diagOpId + " texture_id=" + id
+                    + " track_id=" + videoTrack.id());
+            NativeDiagFileSink.emit(
+                "JBR37_ADD_SINK_COMPLETED", null, diagOpId, videoTrack.id(), null, id,
+                "recv", "video", "{\"op_id\":\"" + diagOpId + "\"}");
         }
     }
 

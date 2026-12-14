@@ -24,6 +24,7 @@ import 'package:talkmate_ai/core/communication/communication_session.dart';
 import 'package:talkmate_ai/core/communication/ice_candidate_delivery_coordinator.dart';
 import 'package:talkmate_ai/core/communication/ice_diagnostics_collector.dart';
 import 'package:talkmate_ai/core/communication/ice_restart_state_coordinator.dart';
+import 'package:talkmate_ai/core/communication/mid_call_signaling_coordinator.dart';
 import 'package:talkmate_ai/core/communication/outgoing_call_acceptance_coordinator.dart';
 import 'package:talkmate_ai/core/communication/pending_accept_offer_coordinator.dart';
 import 'package:talkmate_ai/core/communication/realtime_subscription_coordinator.dart';
@@ -539,6 +540,8 @@ class RtpAudioSnapshotCoordinator {
       log(
         '[CALL_DIAG] RTP_AUDIO_SNAPSHOT: callId=$_activeCallId, peer=$_activePeerId, gen=$_activePeerGeneration, pcId=$pcId, trigger=$trigger, state=${media.callState}, ice=${media.iceState}, signaling=${media.signalingState}, isMuted=${media.isMuted}, localTracks=${media.localTrackCount}, localTrackIds=${media.localTrackIds.join(",")}, localTrackEnabled=${media.localTrackEnabled.join(",")}, audioSenders=${media.audioSenderCount}, senderTrackIds=${media.senderTrackIds.join(",")}, senderTrackEnabled=${media.senderTrackEnabled.join(",")}, directions=${media.transceiverDirections.join(",")}, outReports=${summary.outboundReportCount}, bytesSent=${summary.bytesSent}, packetsSent=${summary.packetsSent}, outAudioLevel=${summary.outAudioLevel ?? "na"}, outTotalAudioEnergy=${summary.outTotalAudioEnergy ?? "na"}, outVad=${summary.outVoiceActivityFlag ?? "na"}, outTrackId=${summary.outTrackIdentifier ?? "na"}, inReports=${summary.inboundReportCount}, bytesReceived=${summary.bytesReceived}, packetsReceived=${summary.packetsReceived}, inAudioLevel=${summary.inAudioLevel ?? "na"}, inTotalAudioEnergy=${summary.inTotalAudioEnergy ?? "na"}, concealedSamples=${summary.concealedSamples ?? "na"}, inTrackId=${summary.inTrackIdentifier ?? "na"}, ts=${DateTime.now().toIso8601String()}',
       );
+      unawaited(WebRTCConnectionManager.instance.logVideoRtpSnapshot(
+          _activeCallId ?? 'unknown', _activePeerId ?? ''));
       return true;
     } catch (_) {
       return false;
@@ -899,6 +902,7 @@ class CommunicationController extends GetxController
   final RxBool isMuted =
       false.obs; // [FIX]: Default to false to ensure hardware activation
   final RxBool isCameraOn = false.obs;
+  final RxInt localPreviewRevision = 0.obs;
 
   // WebRTC
   webrtc.MediaStream? localStream;
@@ -1203,6 +1207,7 @@ class CommunicationController extends GetxController
   void onInit() {
     super.onInit();
     localRenderer.initialize();
+    CallDiagLogger.log('[CALL_DIAG] LOCAL_RENDERER_INIT');
     _ensureNavigatorReady();
     WidgetsBinding.instance.addObserver(this);
     CallNotificationManager.instance.init();
@@ -1367,14 +1372,19 @@ class CommunicationController extends GetxController
     if (debugLogs.length > 50) debugLogs.removeLast();
   }
 
+  /// Only genuine engine detachment should trigger automatic lifecycle teardown.
+  /// Backgrounding (`paused`) must keep ringing and active calls alive.
+  @visibleForTesting
+  static bool shouldLeaveSessionOnLifecycleState(AppLifecycleState state) =>
+      state == AppLifecycleState.detached;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.detached ||
-        state == AppLifecycleState.paused) {
+    if (shouldLeaveSessionOnLifecycleState(state)) {
       // Small window to attempt cleanup before the OS kills the process
       if (sessionId.value.isNotEmpty && !_sessionClosed) {
         debugPrint(
-            'Stage R5: App Backgrounding/Detaching. Triggering urgent cleanup.');
+            'Stage R5: App Detaching. Triggering urgent cleanup.');
         unawaited(leaveSession(reason: 'app_lifecycle_$state'));
       }
     } else if (state == AppLifecycleState.resumed && GetPlatform.isAndroid) {
@@ -1385,18 +1395,120 @@ class CommunicationController extends GetxController
     }
   }
 
+  MidCallSignalingCoordinator? _midCallCoordinator;
+
+  /// J-B-R32-FIX: Lazily initializes and owns the per-call MidCallSignalingCoordinator
+  /// once callId and authenticated userId are valid.
+  MidCallSignalingCoordinator? _ensureMidCallCoordinator() {
+    if (isClosed || webRTCState.value == WebRTCLifecycle.ended) return null;
+    final activeCallId = sessionId.value;
+    final myUid = currentUserId;
+    if (!CallDiagLogger.isUUID(activeCallId) || !CallDiagLogger.isUUID(myUid)) {
+      return null;
+    }
+
+    final peerIds = participants
+        .where((p) => !p.isLocal && CallDiagLogger.isUUID(p.id))
+        .map((p) => p.id)
+        .toSet();
+
+    final existing = _midCallCoordinator;
+    if (existing != null &&
+        !existing.isDisposed &&
+        existing.callId == activeCallId) {
+      existing.authorizedPeerIds.addAll(peerIds);
+      return existing;
+    }
+
+    _disposeMidCallCoordinator(reason: 'call_context_replaced');
+
+    final coord = MidCallSignalingCoordinator(
+      callId: activeCallId,
+      localUserId: myUid,
+      authorizedPeerIds: peerIds,
+      store: SupabaseMidCallSignalStore(_supabase),
+      sendBroadcast: (record) async {
+        _sendSignal(
+          receiverId: record.receiverId,
+          type: record.type.name,
+          data: <String, dynamic>{
+            ...record.payload,
+            'cid': record.negotiationId,
+            'v': record.version,
+          },
+        );
+      },
+      getSignalingState: (peerId) =>
+          _webrtc.getPeer(peerId)?.signalingState ??
+          webrtc.RTCSignalingState.RTCSignalingStateStable,
+      applyRemoteOffer: (peerId, sdp, negotiationId) async {
+        final pc = _webrtc.getPeer(peerId);
+        if (pc == null) return null;
+        await pc.setRemoteDescription(
+          webrtc.RTCSessionDescription(sdp, 'offer'),
+        );
+        final answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        CallDiagLogger.log(
+          '[CALL_DIAG] MID_CALL_OFFER_APPLIED_AND_ANSWERED: callId=$activeCallId, cid=$negotiationId, peer=$peerId',
+        );
+        return answer.sdp;
+      },
+      applyRemoteAnswer: (peerId, sdp, negotiationId) async {
+        final pc = _webrtc.getPeer(peerId);
+        if (pc == null) return;
+        await pc.setRemoteDescription(
+          webrtc.RTCSessionDescription(sdp, 'answer'),
+        );
+        CallDiagLogger.log(
+          '[CALL_DIAG] MID_CALL_ANSWER_APPLIED: callId=$activeCallId, cid=$negotiationId, peer=$peerId',
+        );
+      },
+      onRemoteCameraStateChanged: (peerId, isVideoOn, version) {
+        if (isClosed) return;
+        for (final p in participants) {
+          if (!p.isLocal && p.id == peerId) {
+            p.isVideoOn.value = isVideoOn;
+            CallDiagLogger.log(
+              '[CALL_DIAG] MID_CALL_CAMERA_STATE_RECOVERED: callId=$activeCallId, peer=$peerId, isVideoOn=$isVideoOn, v=$version',
+            );
+            break;
+          }
+        }
+      },
+    );
+    _midCallCoordinator = coord;
+    CallDiagLogger.log(
+      '[CALL_DIAG] MID_CALL_COORDINATOR_INITIALIZED: callId=$activeCallId, uid=$myUid, peers=${peerIds.length}',
+    );
+    return coord;
+  }
+
+  void _disposeMidCallCoordinator({required String reason}) {
+    final coord = _midCallCoordinator;
+    if (coord != null) {
+      coord.dispose();
+      _midCallCoordinator = null;
+      CallDiagLogger.log(
+        '[CALL_DIAG] MID_CALL_COORDINATOR_DISPOSED: callId=${coord.callId}, reason=$reason',
+      );
+    }
+  }
+
   @override
   void onClose() {
     debugPrint('🏃 Sovereign: Controller onClose');
     if (sessionId.value.isNotEmpty && !_sessionClosed) {
       unawaited(leaveSession(reason: 'controller_onClose'));
     }
+    _disposeMidCallCoordinator(reason: 'controller_onClose');
     _callStreamSub?.cancel();
     unawaited(_callDbStreamRetryCoordinator.dispose());
     _answerFallbackPoller.cancel(reason: 'controller_onClose');
     _iceRestartState.resetAll();
     _adaptiveEchoTimer?.cancel();
     unawaited(localRenderer.dispose());
+    CallDiagLogger.log('[CALL_DIAG] LOCAL_RENDERER_DISPOSE');
     _stopTalkingMonitor();
     unawaited(_audioRecorder.dispose());
     WidgetsBinding.instance.removeObserver(this);
@@ -1573,15 +1685,21 @@ class CommunicationController extends GetxController
 
   /// Accepts the currently ringing call (Unified Entry Point)
   Future<void> acceptCall() async {
+    CallDiagLogger.log(
+        'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] WIN_COMMUNICATION_ACCEPT_ENTERED | callId: ${sessionId.value} | status: ${_engine.status.name} | initInProgress: $_isInitP2PInProgress');
     _hasUserAccepted = true; // [Stage R24]: Mark intent immediately
     if (_engine.status != CommSessionStatus.ringingIncoming &&
         _engine.status != CommSessionStatus.idle) {
+      CallDiagLogger.log(
+          'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] WIN_COMMUNICATION_ACCEPT_IGNORED | callId: ${sessionId.value} | reason: status_${_engine.status.name}');
       addLog(
           '⚠️ Sovereign: acceptCall ignored (Status: ${_engine.status.name})');
       return;
     }
 
     if (_isInitP2PInProgress) {
+      CallDiagLogger.log(
+          'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] WIN_COMMUNICATION_ACCEPT_IGNORED | callId: ${sessionId.value} | reason: init_in_progress');
       addLog(
           '⚠️ Sovereign: acceptCall ignored (Initialization already in progress)');
       return;
@@ -1741,8 +1859,11 @@ class CommunicationController extends GetxController
   Future<void> ensureForegroundExecution() async {
     if (kIsWeb || !Platform.isAndroid) return;
     try {
-      final caller = participants.firstWhereOrNull((p) => !p.isLocal)?.name ??
-          'TalkMate User';
+      final caller = CallForegroundService.resolveActiveCallerName(
+        participantName: participants.firstWhereOrNull((p) => !p.isLocal)?.name,
+        metadataCallerName: _engine.metadata?.callerName,
+        sessionName: sessionName.value,
+      );
       // Signal intention to system
       await CallForegroundService.start(caller, isCameraOn.value);
       debugPrint('[SERVICE] Foreground service started');
@@ -1756,16 +1877,25 @@ class CommunicationController extends GetxController
     final data = await _supabase.from('rooms').select().eq('id', id).single();
     sessionName.value = data['name'] ?? 'Session';
 
-    // [Stage R22] Join Cleansing (Clause 11)
-    // Remove self from ALL other rooms before joining a new one to prevent stale counts
+    // [Stage R22 / OP-03.3 Rev 04] Join Cleansing via concurrency-safe leave_room() RPC
+    // Remove self from ALL other rooms before joining a new one using consistent rooms -> room_participants locking
     try {
-      await _supabase
+      final staleRows = await _supabase
           .from('room_participants')
-          .delete()
+          .select('room_id')
           .eq('user_id', currentUserId)
+          .neq('room_id', id)
           .timeout(const Duration(seconds: 2));
+      for (final row in (staleRows as List)) {
+        final staleRoomId = row['room_id']?.toString();
+        if (staleRoomId != null && staleRoomId.isNotEmpty) {
+          await _supabase
+              .rpc('leave_room', params: {'p_room_id': staleRoomId})
+              .timeout(const Duration(seconds: 2));
+        }
+      }
       debugPrint(
-          '🧹 Sovereign: Cleansed stale participation records for $currentUserId');
+          '🧹 Sovereign: Cleansed stale participation records via leave_room() for $currentUserId');
     } catch (e) {
       debugPrint('⚠️ Sovereign: Join Cleansing failed (non-critical): $e');
     }
@@ -1809,20 +1939,30 @@ class CommunicationController extends GetxController
           .eq('id', otherId)
           .maybeSingle();
 
+      final resolvedName = CallForegroundService.resolveActiveCallerName(
+        participantName: profile?['full_name']?.toString(),
+        metadataCallerName: profile?['username']?.toString(),
+        sessionName: _engine.metadata?.callerName,
+      );
+
       // Update session name if not set
       if (sessionName.value.isEmpty || sessionName.value == 'Session') {
-        sessionName.value = profile?['username'] ?? 'Unknown';
+        sessionName.value = resolvedName;
       }
 
       participants.add(CommunicationParticipant(
         id: otherId,
         rowId: 'remote',
-        name: profile?['username'] ?? 'User',
+        name: resolvedName,
         avatarUrl: profile?['avatar_url'],
         isLocal: false,
         isMuted: false,
         isVideoOn: isVideo || data['type'] == 'video',
       ));
+      if (!kIsWeb && Platform.isAndroid) {
+        unawaited(
+            CallForegroundService.updateCallerName(resolvedName, isCameraOn.value));
+      }
       addLog('✅ Sovereign: Remote participant added (Late Fetch)');
     } catch (e) {
       addLog('⚠️ Sovereign: Failed to ensure participant: $e');
@@ -2059,6 +2199,7 @@ class CommunicationController extends GetxController
       _processedSignals.clear();
       _remoteAnswerCoordinator.reset();
       _rtpSnapshotCoordinator.stop();
+      _disposeMidCallCoordinator(reason: 'call_cleanup');
       _iceRestartGuard.reset();
       _webrtc.cancelAllIceWatchdogs();
       isExitConfirmationOpen = false;
@@ -2157,11 +2298,9 @@ class CommunicationController extends GetxController
 
     try {
       if (type == CommunicationSessionType.room) {
-        if (participantId != null) {
+        if (id.isNotEmpty) {
           await _supabase
-              .from('room_participants')
-              .delete()
-              .eq('id', participantId)
+              .rpc('leave_room', params: {'p_room_id': id})
               .timeout(const Duration(seconds: 3));
         }
       } else {
@@ -2239,7 +2378,13 @@ class CommunicationController extends GetxController
               type: PostgresChangeFilterType.eq, column: 'room_id', value: id),
           callback: (p) => _handleDeleteParticipant(p.oldRecord),
         )
-        .onBroadcast(event: 'signaling', callback: (p) => _handleSignaling(p))
+        .onBroadcast(
+            event: 'signaling',
+            callback: (p) {
+              CallDiagLogger.log(
+                  '[CALL_DIAG] SIGNAL_BROADCAST_RECEIVED: platform=${defaultTargetPlatform.name}, callId=${sessionId.value}');
+              _handleSignaling(p);
+            })
         .subscribe((status, [e]) {
       if (status == RealtimeSubscribeStatus.subscribed) {
         // [Mesh] Announce presence to rooms
@@ -2280,6 +2425,7 @@ class CommunicationController extends GetxController
       _pendingAcceptCallId = null;
       _activeRemoteIceUfrag = null;
       _rtpSnapshotCoordinator.stop();
+      _disposeMidCallCoordinator(reason: 'session_replaced');
       _iceRestartGuard.reset();
       _webrtc.cancelAllIceWatchdogs();
       isExitConfirmationOpen = false;
@@ -2389,10 +2535,25 @@ class CommunicationController extends GetxController
             webRTCState.value != WebRTCLifecycle.ended) {
           unawaited(_fetchCallFallbackCatchUp(id));
         }
+        if (sessionId.value == id &&
+            webRTCState.value != WebRTCLifecycle.ended) {
+          final coord = _ensureMidCallCoordinator();
+          if (coord != null) {
+            unawaited(
+              coord.triggerRecovery(
+                reason: wasRecovery ? 'realtime_reconnected' : 'realtime_subscribed',
+              ),
+            );
+            coord.startActiveReconciliation();
+          }
+        }
       },
       onFailed: (status, error) {
         addLog('⚠️ Signaling: Channel ${status.name} for $id: $error');
         _scheduleIceCandidateFallbackCatchUp(id);
+        _ensureMidCallCoordinator()?.scheduleBoundedRecovery(
+          reason: 'realtime_failed_${status.name}',
+        );
       },
       shouldRetry: () =>
           !isClosed &&
@@ -3313,13 +3474,20 @@ class CommunicationController extends GetxController
       required String type,
       required Map<String, dynamic> data,
       int attempt = 1}) {
+    final callId = sessionId.value;
+    CallDiagLogger.log(
+        '[CALL_DIAG] SIGNAL_BROADCAST_SEND_ENTERED: callId=$callId, cid=$_currentNegotiationId, receiverId=$receiverId, type=$type, channelPresent=${_channel != null}, engineStatus=${_engine.status.name}');
     if (_channel == null || _engine.status == CommSessionStatus.idle) {
+      final reason = _channel == null ? 'channel_null' : 'engine_idle';
+      CallDiagLogger.log(
+          '[CALL_DIAG] SIGNAL_BROADCAST_SKIPPED: callId=$callId, cid=$_currentNegotiationId, receiverId=$receiverId, type=$type, reason=$reason, result=dispatch_skipped');
       return;
     }
 
-    final callId = sessionId.value;
     final int version = _sessionVersions[callId] ?? 0;
 
+    CallDiagLogger.log(
+        '[CALL_DIAG] SIGNAL_BROADCAST_SEND_STARTED: callId=$callId, cid=$_currentNegotiationId, receiverId=$receiverId, type=$type, result=dispatch_started');
     // ignore: invalid_use_of_protected_member
     final res = (_channel as dynamic).send(
       type: RealtimeListenTypes.broadcast,
@@ -3338,6 +3506,16 @@ class CommunicationController extends GetxController
         'timestamp': DateTime.now().toIso8601String(),
       },
     );
+    if (res is Future) {
+      final sw = Stopwatch()..start();
+      res.then((value) {
+        CallDiagLogger.log(
+            '[CALL_DIAG] SIGNAL_BROADCAST_SEND_COMPLETED: callId=$callId, cid=$_currentNegotiationId, receiverId=$receiverId, type=$type, elapsedMs=${sw.elapsedMilliseconds}, result=send_future_completed, response=$value');
+      }, onError: (Object err) {
+        CallDiagLogger.log(
+            '[CALL_DIAG] SIGNAL_BROADCAST_SEND_FAILED: callId=$callId, cid=$_currentNegotiationId, receiverId=$receiverId, type=$type, elapsedMs=${sw.elapsedMilliseconds}, result=send_future_exception, errorType=${err.runtimeType}');
+      });
+    }
     addLog('📡 Sent: $type -> $receiverId');
 
     if (res == 'ok') {
@@ -3530,8 +3708,8 @@ class CommunicationController extends GetxController
     // [HARD_TRACK_STOP]: Strictly disable video track when camera is off
     _webrtc.toggleVideo(isCameraOn.value);
 
-    // [Stage R26]: Intelligent Media Upgrade
-    // If camera is on but localStream lacks video, we need to upgrade.
+    // [Stage R26 / CAPTURE_03]: Step 1 — Local video-track acquisition.
+    // Acquire a video track only when localStream lacks one.
     if (isCameraOn.value && (localStream?.getVideoTracks().isEmpty ?? true)) {
       try {
         final hasAudio = localStream?.getAudioTracks().isNotEmpty ?? false;
@@ -3555,31 +3733,49 @@ class CommunicationController extends GetxController
         // [ZERO_LOOPBACK_STRATEGY_UPGRADE]
         // We strictly isolate the video track to prevent audio loopback from the renderer.
         if (localStream != null && localStream!.getVideoTracks().isNotEmpty) {
+          if (localRenderer.textureId == null) {
+            CallDiagLogger.log(
+                '[CALL_DIAG] WINDOWS_LOCAL_RENDERER_INITIALIZE_STARTED: callId=${sessionId.value}');
+            await localRenderer.initialize();
+            CallDiagLogger.log(
+                '[CALL_DIAG] WINDOWS_LOCAL_RENDERER_INITIALIZE_COMPLETED: callId=${sessionId.value}, texture_id=${localRenderer.textureId}');
+          }
           final videoOnlyStream =
               await webrtc.createLocalMediaStream('local_video_proxy_upgrade');
           for (var track in localStream!.getVideoTracks()) {
             await videoOnlyStream.addTrack(track);
           }
+          CallDiagLogger.log(
+              '[CALL_DIAG] WINDOWS_LOCAL_RENDERER_SOURCE_ASSIGNMENT_STARTED: callId=${sessionId.value}, texture_id=${localRenderer.textureId}, stream_id=${videoOnlyStream.id}');
           localRenderer.srcObject = videoOnlyStream;
-          addLog('🎥 [UPGRADE] Video proxy attached (Audio Isolated)');
-        }
-
-        // [REPAIR P5]: Attach the new video track to peers using replaceTrack
-        // when a video sender already exists, otherwise add a single SendRecv
-        // video transceiver. This never touches the audio sender (mute stays in
-        // sync) and avoids duplicate video m-lines from add/remove churn.
-        await _webrtc.upgradeVideoForPeers();
-
-        // Renegotiate with all peers to announce the new video stream
-        for (var p in participants) {
-          if (!p.isLocal) {
-            await _renegotiate(p.id);
+          if (!isClosed) {
+            localPreviewRevision.value++;
           }
+          CallDiagLogger.log(
+              '[CALL_DIAG] WINDOWS_LOCAL_RENDERER_SOURCE_ASSIGNMENT_COMPLETED: callId=${sessionId.value}, texture_id=${localRenderer.textureId}, render_video=${localRenderer.renderVideo}, rev=${localPreviewRevision.value}');
+          addLog('🎥 [UPGRADE] Video proxy attached (Audio Isolated)');
         }
       } catch (e) {
         debugPrint('❌ Upgrade to Video Failed: $e');
         isCameraOn.value = false;
         _webrtc.toggleVideo(false);
+      }
+    }
+
+    // [CAPTURE_03]: Step 2 — Per-peer video sender verification & conditional
+    // renegotiation. Runs whenever camera is enabled, even if localStream
+    // already contained a video track.
+    if (isCameraOn.value &&
+        (localStream?.getVideoTracks().isNotEmpty ?? false)) {
+      try {
+        final peersNeedingRenegotiation = await _webrtc.upgradeVideoForPeers();
+        for (var p in participants) {
+          if (!p.isLocal && peersNeedingRenegotiation.contains(p.id)) {
+            await _renegotiate(p.id);
+          }
+        }
+      } catch (e) {
+        debugPrint('❌ Per-peer video sender attachment failed: $e');
       }
     }
 
@@ -3591,6 +3787,27 @@ class CommunicationController extends GetxController
           receiverId: 'all',
           type: 'camera',
           data: {'is_video_on': isCameraOn.value});
+      // J-B-R32-FIX: Persist camera state via MidCallSignalingCoordinator (monotonic version).
+      final coord = _ensureMidCallCoordinator();
+      if (coord != null) {
+        for (final p in participants) {
+          if (!p.isLocal && CallDiagLogger.isUUID(p.id)) {
+            unawaited(
+              coord
+                  .publishCameraState(
+                    receiverId: p.id,
+                    isVideoOn: isCameraOn.value,
+                  )
+                  .catchError((Object e) {
+                    CallDiagLogger.log(
+                      '[CALL_DIAG] MID_CALL_CAMERA_PERSIST_FAILED: callId=${sessionId.value}, peer=${p.id}, error=${e.runtimeType}',
+                    );
+                    return null;
+                  }),
+            );
+          }
+        }
+      }
     }
 
     startControlsTimer();
@@ -3620,18 +3837,54 @@ class CommunicationController extends GetxController
     }
 
     try {
+      final callId = sessionId.value;
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_STARTED: callId=$callId, cid=$_currentNegotiationId, remoteUserId=$userId, state=${pc.signalingState?.name}');
       // [REPAIR P4]: Set makingOffer so the remote side's perfect-negotiation
       // glare detection works for renegotiation (it previously never did).
       if (sovereign != null) sovereign.makingOffer = true;
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_OFFER_CREATE_STARTED: callId=$callId, cid=$_currentNegotiationId, remoteUserId=$userId');
       final offer = await pc.createOffer();
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_OFFER_CREATE_COMPLETED: callId=$callId, cid=$_currentNegotiationId, remoteUserId=$userId, type=${offer.type}');
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_LOCAL_DESCRIPTION_STARTED: callId=$callId, cid=$_currentNegotiationId, remoteUserId=$userId, stateBefore=${pc.signalingState?.name}');
       await pc.setLocalDescription(offer);
-      _sendSignal(
-        receiverId: userId,
-        type: 'offer',
-        data: {'sdp': offer.sdp, 'cid': _currentNegotiationId},
-      );
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_LOCAL_DESCRIPTION_COMPLETED: callId=$callId, cid=$_currentNegotiationId, remoteUserId=$userId, stateAfter=${pc.signalingState?.name}');
+      // J-B-R32-FIX: Persist & dispatch mid-call offer via MidCallSignalingCoordinator.
+      final coord = _ensureMidCallCoordinator();
+      if (coord != null && offer.sdp != null) {
+        try {
+          await coord.dispatchOffer(
+            receiverId: userId,
+            negotiationId: _currentNegotiationId ?? 'neg-$userId',
+            sdp: offer.sdp!,
+          );
+        } catch (persistErr) {
+          CallDiagLogger.log(
+            '[CALL_DIAG] MID_CALL_OFFER_PERSIST_FAILED: callId=$callId, cid=$_currentNegotiationId, peer=$userId, error=${persistErr.runtimeType}',
+          );
+          _sendSignal(
+            receiverId: userId,
+            type: 'offer',
+            data: {'sdp': offer.sdp, 'cid': _currentNegotiationId},
+          );
+        }
+      } else {
+        _sendSignal(
+          receiverId: userId,
+          type: 'offer',
+          data: {'sdp': offer.sdp, 'cid': _currentNegotiationId},
+        );
+      }
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_SIGNAL_DISPATCHED: callId=$callId, cid=$_currentNegotiationId, remoteUserId=$userId');
       addLog('📡 [P4] Renegotiation offer sent -> $userId');
     } catch (e) {
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_FAILED: callId=${sessionId.value}, cid=$_currentNegotiationId, remoteUserId=$userId, errorType=${e.runtimeType}');
       debugPrint('❌ Renegotiation failed for $userId: $e');
     } finally {
       if (sovereign != null) sovereign.makingOffer = false;
@@ -3840,6 +4093,8 @@ class CommunicationController extends GetxController
   }
 
   Future<void> _handleRenegotiationOffer(String senderId, String sdp) async {
+    CallDiagLogger.log(
+        '[CALL_DIAG] REMOTE_OFFER_PROCESSING_STARTED: callId=${sessionId.value}, cid=$_currentNegotiationId, senderId=$senderId, platform=${defaultTargetPlatform.name}');
     final signalKey = '${sessionId.value}_reneg_offer_${sdp.hashCode}';
     if (_processedSignals.contains(signalKey)) {
       addLog('♻️ [P4] Renegotiation offer already processed.');
@@ -3894,21 +4149,38 @@ class CommunicationController extends GetxController
       if (sdp.trim().isEmpty) {
         throw ArgumentError('Remote renegotiation offer SDP is empty');
       }
+      final callId = sessionId.value;
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_OFFER_ACCEPTED: callId=$callId, cid=$_currentNegotiationId, senderId=$senderId, platform=${defaultTargetPlatform.name}');
       sovereign.isSettingRemoteAnswerPending = false;
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_OFFER_SET_REMOTE_DESCRIPTION_STARTED: callId=$callId, cid=$_currentNegotiationId, type=offer, senderId=$senderId, stateBefore=${pc.signalingState?.name}');
       await pc.setRemoteDescription(webrtc.RTCSessionDescription(sdp, 'offer'));
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_OFFER_SET_REMOTE_DESCRIPTION_COMPLETED: callId=$callId, cid=$_currentNegotiationId, type=offer, senderId=$senderId, stateAfter=${pc.signalingState?.name}');
       addLog('📄 [P4] Renegotiation REMOTE_SDP_SET (offer).');
 
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_ANSWER_CREATE_STARTED: callId=$callId, cid=$_currentNegotiationId, senderId=$senderId');
       final answer = await pc.createAnswer();
       if (answer.sdp == null || answer.sdp!.trim().isEmpty) {
         throw StateError('Created renegotiation answer SDP is empty or null');
       }
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_ANSWER_CREATE_COMPLETED: callId=$callId, cid=$_currentNegotiationId, type=${answer.type}, senderId=$senderId');
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_ANSWER_LOCAL_DESCRIPTION_STARTED: callId=$callId, cid=$_currentNegotiationId, stateBefore=${pc.signalingState?.name}');
       await pc.setLocalDescription(answer);
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_ANSWER_LOCAL_DESCRIPTION_COMPLETED: callId=$callId, cid=$_currentNegotiationId, stateAfter=${pc.signalingState?.name}');
 
       _sendSignal(
         receiverId: senderId,
         type: 'answer',
         data: {'sdp': answer.sdp, 'cid': _currentNegotiationId},
       );
+      CallDiagLogger.log(
+          '[CALL_DIAG] RENEGOTIATION_ANSWER_SIGNAL_DISPATCHED: callId=$callId, cid=$_currentNegotiationId, receiverId=$senderId');
       addLog('📡 [P4] Renegotiation answer sent -> $senderId.');
 
       _processedSignals.add(signalKey);
@@ -4276,6 +4548,8 @@ class CommunicationController extends GetxController
 
         addLog(
             '⚡ Handle Signal: ANSWER | Initiator=$isInitiator | Source=broadcast');
+        CallDiagLogger.log(
+            '[CALL_DIAG] REMOTE_ANSWER_PROCESSING_STARTED: callId=${sessionId.value}, cid=$answerCid, type=answer, senderId=$senderId, platform=${defaultTargetPlatform.name}');
 
         await _applyRemoteAnswerUnified(
           callId: sessionId.value,
@@ -4794,14 +5068,25 @@ class CommunicationController extends GetxController
         await Future.delayed(const Duration(milliseconds: 100));
       }
 
-      // [PHASE 03.16]: Bind local audio track to negotiated Unified Plan audio transceiver
-      // before createAnswer() so Android callee transmits outbound RTP (fixes sent=0).
-      final bound = await _webrtc.ensureLocalAudioBoundForAnswer(userId);
+      // [PHASE 03.38-BD-F]: Ensure local audio is initialized and bound to the
+      // negotiated Unified Plan audio transceiver (SendRecv) before createAnswer().
+      final bound = await _webrtc.ensureCalleeAudioReadyForAnswer(
+        userId,
+        callId: sessionId.value,
+      );
       CallDiagLogger.log(
           '[CALL_DIAG] CALLEE_AUDIO_BIND_BEFORE_ANSWER: callId=${sessionId.value}, peer=$userId, gen=${peer.peerGeneration}, bound=$bound');
+      if (!bound) {
+        throw StateError(
+            'Callee local audio not ready/bound before initial createAnswer');
+      }
 
       final answer = await peer.createAnswer();
+      CallDiagLogger.log(
+          '[CALL_DIAG] WIN_ACCEPT_CREATE_ANSWER_COMPLETED: callId=${sessionId.value}, peer=$userId, gen=${peer.peerGeneration}');
       await peer.setLocalDescription(answer);
+      CallDiagLogger.log(
+          '[CALL_DIAG] WIN_ACCEPT_SET_LOCAL_DESCRIPTION_COMPLETED: callId=${sessionId.value}, peer=$userId, gen=${peer.peerGeneration}');
 
       addLog('📄 LOCAL_SDP_SET (Answer) - Delayed');
       unawaited(_captureWindowsCalleeIceSnapshot(
@@ -4944,7 +5229,11 @@ class CommunicationController extends GetxController
       index = participants.length - 1;
     }
 
+    final previousStream = participants[index].remoteStream.value;
     participants[index].remoteStream.value = stream;
+    final videoTrackIds = stream.getVideoTracks().map((t) => t.id).join(',');
+    CallDiagLogger.log(
+        '[CALL_DIAG] REMOTE_STREAM_DELIVERED_TO_UI: callId=${sessionId.value}, peerId=$userId, cid=$_currentNegotiationId, streamId=${stream.id}, streamObjectIdentity=${identityHashCode(stream)}, videoTrackCount=${stream.getVideoTracks().length}, audioTrackCount=${stream.getAudioTracks().length}, videoTrackIds=$videoTrackIds, deliveryType=${previousStream == null ? 'initial' : 'update'}');
     if (stream.getAudioTracks().isNotEmpty) {
       // [AUDIO_FIX]: Explicitly enable all tracks in the received stream
       for (var track in stream.getAudioTracks()) {
@@ -6085,29 +6374,14 @@ class CommunicationController extends GetxController
         final localTrackEnabled =
             localAudioTracks.map((t) => t.enabled).toList();
 
-        final senderTrackIds = <String>[];
-        final senderTrackEnabled = <bool>[];
-        final directions = <String>[];
-        try {
-          final senders = await capturedPc.getSenders();
-          for (final sender in senders) {
-            final track = sender.track;
-            if (track != null && track.kind == 'audio') {
-              senderTrackIds.add(track.id ?? 'unknown');
-              senderTrackEnabled.add(track.enabled);
-            }
-          }
-        } catch (_) {}
-        try {
-          final transceivers = await capturedPc.getTransceivers();
-          for (final t in transceivers) {
-            final kind = t.sender.track?.kind ?? t.receiver.track?.kind;
-            if (kind == 'audio') {
-              final dir = await t.getCurrentDirection();
-              directions.add(dir?.name ?? 'unknown');
-            }
-          }
-        } catch (_) {}
+        // [J-B-R41]: Do NOT call capturedPc.getSenders() or capturedPc.getTransceivers()
+        // from periodic diagnostics. In org.webrtc.PeerConnection (Android SDK 137.7151.04),
+        // getTransceivers()/getReceivers() disposes all previously cached RtpTransceiver/
+        // RtpReceiver Java wrappers and their cachedTrack (MediaStreamTrack.dispose()),
+        // invalidating active remote VideoTracks. Use already-owned Dart state instead.
+        final senderTrackIds = localTrackIds;
+        final senderTrackEnabled = localTrackEnabled;
+        final directions = const <String>['omitted_safe_ownership'];
 
         return RtpAudioMediaState(
           isMuted: isMuted.value,
@@ -6214,11 +6488,18 @@ class CommunicationController extends GetxController
       final peer = _webrtc.getSovereign(userId);
       if (peer == null) throw Exception('SovereignPeer is NULL during Restart');
 
-      // [PHASE 03.16]: Bind local audio track to negotiated Unified Plan audio transceiver
-      // before createAnswer() so Android callee transmits outbound RTP (fixes sent=0).
-      final bound = await _webrtc.ensureLocalAudioBoundForAnswer(userId);
+      // [PHASE 03.38-BD-F]: Ensure local audio is initialized and bound to the
+      // negotiated Unified Plan audio transceiver (SendRecv) before createAnswer().
+      final bound = await _webrtc.ensureCalleeAudioReadyForAnswer(
+        userId,
+        callId: sessionId.value,
+      );
       CallDiagLogger.log(
           '[CALL_DIAG] CALLEE_AUDIO_BIND_BEFORE_ANSWER: callId=${sessionId.value}, peer=$userId, gen=${peer.peerGeneration}, bound=$bound');
+      if (!bound) {
+        throw StateError(
+            'Callee local audio not ready/bound before initial createAnswer');
+      }
 
       final answer = await peer.createAnswer();
 

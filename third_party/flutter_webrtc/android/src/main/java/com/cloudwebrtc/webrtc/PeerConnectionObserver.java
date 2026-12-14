@@ -477,6 +477,13 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
   @Override
   public void onAddTrack(RtpReceiver receiver, MediaStream[] mediaStreams) {
     Log.d(TAG, "onAddTrack");
+    // [J-B-R41]: Retain the stable receiver-owned track from onAddTrack in remoteTracks
+    // so getTrackForId() resolves it directly instead of borrowing a transient wrapper
+    // from peerConnection.getTransceivers() (which disposes prior cached tracks on every call).
+    MediaStreamTrack receivedTrack = receiver != null ? receiver.track() : null;
+    if (receivedTrack != null) {
+      remoteTracks.put(receivedTrack.id(), receivedTrack);
+    }
     // for plan-b
     for (MediaStream stream : mediaStreams) {
       String streamId = stream.getId();

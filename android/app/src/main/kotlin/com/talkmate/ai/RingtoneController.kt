@@ -26,7 +26,7 @@ object RingtoneController {
 
             try {
                 Log.d("RingtoneController", "🔔 Starting native incoming call ringtone...")
-                val resId = context.resources.getIdentifier("call_incomming", "raw", context.packageName)
+                val resId = context.resources.getIdentifier("call_ringtone", "raw", context.packageName)
                 if (resId != 0) {
                     mediaPlayer = MediaPlayer.create(context.applicationContext, resId).apply {
                         setAudioAttributes(
@@ -41,7 +41,7 @@ object RingtoneController {
                     isRinging = true
                     Log.d("RingtoneController", "🔔 Native ringtone playback started successfully.")
                 } else {
-                    Log.w("RingtoneController", "⚠️ raw/call_incomming sound resource not found.")
+                    Log.w("RingtoneController", "⚠️ raw/call_ringtone sound resource not found.")
                     isRinging = true
                 }
             } catch (e: Exception) {

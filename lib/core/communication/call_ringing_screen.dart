@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:talkmate_ai/core/app_brain/assimilation/engine/sovereign_communication_engine.dart';
+import 'package:talkmate_ai/core/communication/call_notification_manager.dart';
 import 'package:talkmate_ai/core/utils/call_diag_logger.dart';
 import 'package:talkmate_ai/data/models/call_model.dart';
 import 'package:talkmate_ai/data/models/user_model.dart';
@@ -10,6 +14,76 @@ import 'package:talkmate_ai/localization/app_localizations.dart';
 import 'package:talkmate_ai/services/audio/app_audio_service.dart';
 import 'package:talkmate_ai/services/call/call_manager.dart';
 import 'package:talkmate_ai/utils/user_display.dart';
+
+const Set<String> _terminalCallStatuses = {
+  'ended',
+  'rejected',
+  'missed',
+  'cancelled',
+  'failed',
+};
+
+/// Monitors a specific [callId] for remote terminal status via initial fetch,
+/// Realtime stream, and error-safe polling fallback.
+class CallRingingTerminalMonitor {
+  final String callId;
+  final Future<String?> Function(String callId) fetchStatus;
+  final Stream<Map<String, dynamic>> Function(String callId) streamUpdates;
+  final Future<void> Function(String callId, String status) onTerminal;
+
+  StreamSubscription<Map<String, dynamic>>? _sub;
+  Timer? _pollTimer;
+  bool _disposed = false;
+  bool _handled = false;
+
+  CallRingingTerminalMonitor({
+    required this.callId,
+    required this.fetchStatus,
+    required this.streamUpdates,
+    required this.onTerminal,
+  });
+
+  void start({Duration pollInterval = const Duration(seconds: 3)}) {
+    unawaited(_checkInitial());
+    _sub = streamUpdates(callId).listen(
+      (row) {
+        if (_disposed || _handled) return;
+        if (row['id']?.toString() != callId) return;
+        final status = row['status']?.toString();
+        if (status != null && _terminalCallStatuses.contains(status)) {
+          _triggerTerminal(status);
+        }
+      },
+      onError: (_) {
+        // Polling fallback handles transient Realtime errors safely.
+      },
+    );
+    _pollTimer = Timer.periodic(pollInterval, (_) => _checkInitial());
+  }
+
+  Future<void> _checkInitial() async {
+    if (_disposed || _handled) return;
+    try {
+      final status = await fetchStatus(callId);
+      if (_disposed || _handled) return;
+      if (status != null && _terminalCallStatuses.contains(status)) {
+        await _triggerTerminal(status);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _triggerTerminal(String status) async {
+    if (_disposed || _handled) return;
+    _handled = true;
+    await onTerminal(callId, status);
+  }
+
+  void dispose() {
+    _disposed = true;
+    _sub?.cancel();
+    _pollTimer?.cancel();
+  }
+}
 
 class CallRingingScreen extends StatefulWidget {
   final String callId;
@@ -35,14 +109,44 @@ class _CallRingingScreenState extends State<CallRingingScreen> {
   final _userRepo = Get.find<IUserRepository>();
 
   bool _isAccepting = false;
+  CallRingingTerminalMonitor? _terminalMonitor;
 
   @override
   void initState() {
     super.initState();
+    CallDiagLogger.log(
+        'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] WIN_CALL_RINGING_SCREEN_READY | callId: ${widget.callId} | isIncoming: ${widget.isIncoming}');
     debugPrint(
         '🔔 RingingScreen: Init (isIncoming: ${widget.isIncoming}, callId: ${widget.callId})');
 
     _playRingtone();
+
+    if (widget.isIncoming) {
+      _terminalMonitor = CallRingingTerminalMonitor(
+        callId: widget.callId,
+        fetchStatus: (id) async {
+          final row = await Supabase.instance.client
+              .from('calls')
+              .select('status')
+              .eq('id', id)
+              .maybeSingle();
+          return row?['status'] as String?;
+        },
+        streamUpdates: (id) {
+          return Supabase.instance.client
+              .from('calls')
+              .stream(primaryKey: ['id'])
+              .eq('id', id)
+              .expand((rows) => rows);
+        },
+        onTerminal: (id, status) async {
+          await _manager.cleanupStaleIncomingCall(id);
+          if (mounted) {
+            Get.back();
+          }
+        },
+      )..start();
+    }
 
     // Listen to Engine status to auto-close if call is ended/active elsewhere
     ever(_engine.statusRx, (status) {
@@ -60,16 +164,24 @@ class _CallRingingScreenState extends State<CallRingingScreen> {
 
   Future<void> _playRingtone() async {
     debugPrint('🔔 RingingScreen: Requesting audio via AppAudioService');
+    final asset = CallNotificationManager.ringtoneAssetForRole(
+      isCaller: !widget.isIncoming,
+    );
     if (widget.isIncoming) {
-      await AppAudioService.instance.play('call_ringtone.mp3', loop: true);
+      if (CallNotificationManager.shouldPlayDartIncomingRingtone()) {
+        await AppAudioService.instance.play(asset, loop: true);
+      }
     } else {
-      await AppAudioService.instance.play('call_incomming.mp3', loop: true);
+      await AppAudioService.instance.play(asset, loop: true);
     }
     debugPrint('🔔 RingingScreen: Audio request SENT');
   }
 
   @override
   void dispose() {
+    _terminalMonitor?.dispose();
+    CallDiagLogger.log(
+        'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] WIN_CALL_RINGING_SCREEN_DISPOSED | callId: ${widget.callId}');
     debugPrint('🔔 RingingScreen: Disposing...');
     // We don't stop sounds here if we want them to continue until accept/decline
     // AppAudioService.instance.stop(...) is called in CallManager.terminateCall or acceptCall
@@ -183,7 +295,7 @@ class _CallRingingScreenState extends State<CallRingingScreen> {
                 _isAccepting = true;
               });
               try {
-                await _manager.acceptCall();
+                await _manager.acceptCall(callId: widget.callId);
               } catch (e) {
                 CallDiagLogger.log(
                     'CALL_DIAG: [${defaultTargetPlatform.name.toUpperCase()}] ACCEPT_BUTTON_ERROR | callId: ${widget.callId} | error: $e');

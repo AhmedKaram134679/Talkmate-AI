@@ -285,11 +285,15 @@ class SovereignPeer {
     transition(CallState.negotiating);
 
     try {
+      CallDiagLogger.log(
+          '[CALL_DIAG] CREATE_OFFER_START: peer=$userId, pcId=${pc.hashCode.toRadixString(16)}, iceRestart=${constraints?['iceRestart'] == true}');
       final offer = await pc.createOffer(constraints ?? {});
       final sdp = offer.sdp;
       if (sdp == null || sdp.trim().isEmpty) {
         throw Exception('createOffer produced null or empty SDP');
       }
+      CallDiagLogger.log(
+          '[CALL_DIAG] CREATE_OFFER_DONE: peer=$userId, pcId=${pc.hashCode.toRadixString(16)}, type=${offer.type}');
       return offer;
     } catch (e) {
       negotiationLock = false;
@@ -316,8 +320,21 @@ class SovereignPeer {
       return;
     }
 
-    await pc.setLocalDescription(description);
-    hasLocalSdp = true;
+    final pcId = pc.hashCode.toRadixString(16);
+    final beforeState = pc.signalingState?.name ?? 'unknown';
+    final sw = Stopwatch()..start();
+    CallDiagLogger.log(
+        '[CALL_DIAG] SET_LOCAL_DESCRIPTION_START: peer=$userId, pcId=$pcId, type=$type, stateBefore=$beforeState');
+    try {
+      await pc.setLocalDescription(description);
+      hasLocalSdp = true;
+      CallDiagLogger.log(
+          '[CALL_DIAG] SET_LOCAL_DESCRIPTION_DONE: peer=$userId, pcId=$pcId, type=$type, stateBefore=$beforeState, stateAfter=${pc.signalingState?.name ?? 'unknown'}, elapsedMs=${sw.elapsedMilliseconds}');
+    } catch (e) {
+      CallDiagLogger.log(
+          '[CALL_DIAG] SET_LOCAL_DESCRIPTION_FAILED: peer=$userId, pcId=$pcId, type=$type, stateBefore=$beforeState, elapsedMs=${sw.elapsedMilliseconds}, error=${e.runtimeType}');
+      rethrow;
+    }
 
     // [R30] Immediate optimization when signalingState updates synchronously
     // (e.g., Android). On Windows where signalingState transitions to Stable
@@ -345,8 +362,21 @@ class SovereignPeer {
           '❌ [SDP_GUARD] setRemoteDescription rejected: type or sdp is null/empty');
       return;
     }
-    await pc.setRemoteDescription(description);
-    hasRemoteSdp = true;
+    final pcId = pc.hashCode.toRadixString(16);
+    final beforeState = pc.signalingState?.name ?? 'unknown';
+    final sw = Stopwatch()..start();
+    CallDiagLogger.log(
+        '[CALL_DIAG] SET_REMOTE_DESCRIPTION_START: peer=$userId, pcId=$pcId, type=$type, stateBefore=$beforeState');
+    try {
+      await pc.setRemoteDescription(description);
+      hasRemoteSdp = true;
+      CallDiagLogger.log(
+          '[CALL_DIAG] SET_REMOTE_DESCRIPTION_DONE: peer=$userId, pcId=$pcId, type=$type, stateBefore=$beforeState, stateAfter=${pc.signalingState?.name ?? 'unknown'}, elapsedMs=${sw.elapsedMilliseconds}');
+    } catch (e) {
+      CallDiagLogger.log(
+          '[CALL_DIAG] SET_REMOTE_DESCRIPTION_FAILED: peer=$userId, pcId=$pcId, type=$type, stateBefore=$beforeState, elapsedMs=${sw.elapsedMilliseconds}, error=${e.runtimeType}');
+      rethrow;
+    }
 
     // Immediate optimization when signalingState updates synchronously;
     // asynchronous Stable transitions are handled by notifySignalingStateChanged().
@@ -641,6 +671,10 @@ class SovereignPeer {
       await pc.addTrack(track, stream);
     } else {
       await pc.addTrack(track);
+    }
+    if (track.kind == 'video') {
+      CallDiagLogger.log(
+          '[CALL_DIAG] VIDEO_SENDER_ATTACHED: peer=$userId, pcId=${pc.hashCode.toRadixString(16)}, trackId=${track.id}, enabled=${track.enabled}, streamId=${stream?.id ?? 'none'}');
     }
   }
 
@@ -1052,6 +1086,11 @@ class WebRTCConnectionManager {
 
     peer.onTrack = (event) async {
       final track = event.track;
+      final eventStreamIds = event.streams.map((s) => s.id).join(',');
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_TRACK_RECEIVED: peer=$remoteUserId, kind=${track.kind}, trackId=${track.id}, enabled=${track.enabled}, streams=${event.streams.length}');
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_TRACK_EVENT_RECEIVED: peerId=$remoteUserId, trackId=${track.id}, trackKind=${track.kind}, eventStreamCount=${event.streams.length}, eventStreamIds=$eventStreamIds');
 
       // [AUDIO_DEDUPLICATION]: Prevent double binding/playback if onTrack fires twice
       if (peer.processedTrackIds.contains(track.id)) {
@@ -1096,11 +1135,19 @@ class WebRTCConnectionManager {
         try {
           stream = await webrtc
               .createLocalMediaStream('remote_fallback_${track.id}');
+          final videoBefore = stream.getVideoTracks().length;
+          final audioBefore = stream.getAudioTracks().length;
+          CallDiagLogger.log(
+              '[CALL_DIAG] REMOTE_STREAM_TRACK_ADD_START: peerId=$remoteUserId, streamId=${stream.id}, streamObjectIdentity=${identityHashCode(stream)}, trackId=${track.id}, trackKind=${track.kind}, videoTrackCountBefore=$videoBefore, audioTrackCountBefore=$audioBefore');
           // [SAFETY]: Verify track is still valid and wrap in try-catch to prevent native crash
           if (track.kind != null) {
             await stream.addTrack(track);
           }
+          CallDiagLogger.log(
+              '[CALL_DIAG] REMOTE_STREAM_TRACK_ADD_DONE: peerId=$remoteUserId, streamId=${stream.id}, streamObjectIdentity=${identityHashCode(stream)}, trackId=${track.id}, trackKind=${track.kind}, videoTrackCountAfter=${stream.getVideoTracks().length}, audioTrackCountAfter=${stream.getAudioTracks().length}');
         } catch (e) {
+          CallDiagLogger.log(
+              '[CALL_DIAG] REMOTE_STREAM_TRACK_ADD_FAILED: peerId=$remoteUserId, trackId=${track.id}, trackKind=${track.kind}, errorType=${e.runtimeType}');
           debugPrint('⚠️ onTrack: Fallback addTrack failed: $e');
           return; // Abort this track processing
         }
@@ -1116,6 +1163,10 @@ class WebRTCConnectionManager {
 
       // [NATIVE_AUDIO_HARDENING]: Professional PCM Sink Handover - DISABLED
       // Default WebRTC Audio Output used instead.
+      final selectedVideoIds = stream.getVideoTracks().map((t) => t.id).join(',');
+      final selectedAudioIds = stream.getAudioTracks().map((t) => t.id).join(',');
+      CallDiagLogger.log(
+          '[CALL_DIAG] REMOTE_STREAM_OBJECT_SELECTED: peerId=$remoteUserId, streamId=${stream.id}, streamObjectIdentity=${identityHashCode(stream)}, videoTrackCount=${stream.getVideoTracks().length}, audioTrackCount=${stream.getAudioTracks().length}, videoTrackIds=$selectedVideoIds, audioTrackIds=$selectedAudioIds');
       onStreamAdded(stream);
     };
 
@@ -1724,24 +1775,83 @@ class WebRTCConnectionManager {
     }
   }
 
-  /// [REPAIR P5]: Attach the current local video track to every peer.
+  /// [REPAIR P5 / CAPTURE_03 / R9]: Attach the current local video track to every peer.
   ///
-  /// Prefers `RTCRtpSender.replaceTrack()` when the peer already has a video
-  /// sender (no new m-line, no renegotiation churn), and only creates a single
-  /// `SendRecv` video transceiver when none exists yet. This never touches the
-  /// audio sender, so mute/unmute stays in sync, and it cannot create the
-  /// duplicate video m-lines that the previous add/remove-transceiver flow did.
-  Future<void> upgradeVideoForPeers() async {
-    final videoTrack = localStream?.getVideoTracks().firstOrNull;
-    if (videoTrack == null) {
-      debugPrint('⚠️ [P5] upgradeVideoForPeers: no local video track.');
-      return;
-    }
+  /// Inspects both `pc.getTransceivers()` (identifying video transceivers via
+  /// `sender.track?.kind == 'video'` or `receiver.track?.kind == 'video'`) and
+  /// `pc.getSenders()` so an existing video transceiver with `sender.track == null`
+  /// is reused via `replaceTrack()` instead of creating a duplicate transceiver.
+  /// Returns the set of peer user IDs whose media structure or direction changed
+  /// and therefore require SDP renegotiation.
+  Future<Set<String>> upgradeVideoForPeers() async {
+    final activePeers = <String, webrtc.RTCPeerConnection>{};
     for (var entry in _peers.entries.toList()) {
       final peer = entry.value;
-      if (peer.isDisposed) continue;
-      final pc = peer.pc;
+      if (!peer.isDisposed) {
+        activePeers[entry.key] = peer.pc;
+      }
+    }
+    return upgradeVideoForPeerConnections(activePeers, localStream);
+  }
+
+  /// Testable per-peer video attachment helper used by [upgradeVideoForPeers].
+  Future<Set<String>> upgradeVideoForPeerConnections(
+    Map<String, webrtc.RTCPeerConnection> peerConnections,
+    webrtc.MediaStream? stream,
+  ) async {
+    final peersNeedingRenegotiation = <String>{};
+    final videoTrack = stream?.getVideoTracks().firstOrNull;
+    if (videoTrack == null || stream == null) {
+      debugPrint('⚠️ [P5] upgradeVideoForPeers: no local video track.');
+      return peersNeedingRenegotiation;
+    }
+    for (final entry in peerConnections.entries) {
+      final peerId = entry.key;
+      final pc = entry.value;
       try {
+        final transceivers = await pc.getTransceivers();
+        final videoTransceivers = transceivers.where((t) {
+          return t.sender.track?.kind == 'video' ||
+              t.receiver.track?.kind == 'video';
+        }).toList();
+
+        if (videoTransceivers.length > 1) {
+          CallDiagLogger.log(
+              '[CALL_DIAG] VIDEO_SENDER_ATTACHMENT: peer=$peerId, trackId=${videoTrack.id}, action=duplicate_transceivers_detected, count=${videoTransceivers.length}');
+        }
+
+        if (videoTransceivers.isNotEmpty) {
+          var selected = videoTransceivers.first;
+          for (final t in videoTransceivers) {
+            if (t.sender.track?.id == videoTrack.id) {
+              selected = t;
+              break;
+            }
+            if (t.sender.track != null && selected.sender.track == null) {
+              selected = t;
+            }
+          }
+          final sender = selected.sender;
+          final hadNullTrack = sender.track == null;
+          if (sender.track?.id == videoTrack.id) {
+            CallDiagLogger.log(
+                '[CALL_DIAG] VIDEO_SENDER_ATTACHMENT: peer=$peerId, trackId=${videoTrack.id}, action=reused');
+          } else {
+            await sender.replaceTrack(videoTrack);
+            CallDiagLogger.log(
+                '[CALL_DIAG] VIDEO_SENDER_ATTACHMENT: peer=$peerId, trackId=${videoTrack.id}, action=${hadNullTrack ? 'reused_null_sender_track' : 'replaced'}');
+          }
+          final currentDir = await selected.getCurrentDirection();
+          if (currentDir == webrtc.TransceiverDirection.RecvOnly ||
+              currentDir == webrtc.TransceiverDirection.Inactive) {
+            await selected.setDirection(webrtc.TransceiverDirection.SendRecv);
+            peersNeedingRenegotiation.add(peerId);
+            CallDiagLogger.log(
+                '[CALL_DIAG] VIDEO_SENDER_ATTACHMENT: peer=$peerId, trackId=${videoTrack.id}, action=direction_updated_to_sendrecv');
+          }
+          continue;
+        }
+
         final senders = await pc.getSenders();
         webrtc.RTCRtpSender? videoSender;
         for (final s in senders) {
@@ -1751,23 +1861,33 @@ class WebRTCConnectionManager {
           }
         }
         if (videoSender != null) {
-          await videoSender.replaceTrack(videoTrack);
-          debugPrint(
-              '🔁 [P5] Replaced video track on existing sender (${entry.key}).');
+          if (videoSender.track?.id == videoTrack.id) {
+            CallDiagLogger.log(
+                '[CALL_DIAG] VIDEO_SENDER_ATTACHMENT: peer=$peerId, trackId=${videoTrack.id}, action=reused');
+          } else {
+            await videoSender.replaceTrack(videoTrack);
+            CallDiagLogger.log(
+                '[CALL_DIAG] VIDEO_SENDER_ATTACHMENT: peer=$peerId, trackId=${videoTrack.id}, action=replaced');
+          }
         } else {
           await pc.addTransceiver(
             track: videoTrack,
             init: webrtc.RTCRtpTransceiverInit(
               direction: webrtc.TransceiverDirection.SendRecv,
-              streams: [localStream!],
+              streams: [stream],
             ),
           );
-          debugPrint('➕ [P5] Added SendRecv video transceiver (${entry.key}).');
+          peersNeedingRenegotiation.add(peerId);
+          CallDiagLogger.log(
+              '[CALL_DIAG] VIDEO_SENDER_ATTACHMENT: peer=$peerId, trackId=${videoTrack.id}, action=added_transceiver');
         }
       } catch (e) {
-        debugPrint('⚠️ [P5] upgradeVideoForPeers error (${entry.key}): $e');
+        CallDiagLogger.log(
+            '[CALL_DIAG] VIDEO_SENDER_ATTACHMENT: peer=$peerId, trackId=${videoTrack.id}, action=error, error=$e');
+        debugPrint('⚠️ [P5] upgradeVideoForPeers error ($peerId): $e');
       }
     }
+    return peersNeedingRenegotiation;
   }
 
   bool _isAudioMuted =
@@ -1833,6 +1953,47 @@ class WebRTCConnectionManager {
     localStream?.getVideoTracks().forEach((track) {
       track.enabled = isVideoOn;
     });
+    CallDiagLogger.log(
+        '[CALL_DIAG] VIDEO_TOGGLE: enabled=$isVideoOn, tracks=${localStream?.getVideoTracks().map((t) => '${t.id}:${t.enabled}').join(',') ?? 'none'}');
+  }
+
+  /// Formats a single video RTP report safely without fabricating missing fields.
+  static String? formatVideoRtpReport({
+    required String callId,
+    required String peerId,
+    required String pcId,
+    required String type,
+    required Map<dynamic, dynamic> values,
+  }) {
+    if (values['kind'] != 'video') return null;
+    if (type != 'outbound-rtp' && type != 'inbound-rtp') return null;
+    return '[CALL_DIAG] VIDEO_RTP_SNAPSHOT: callId=$callId, peer=$peerId, pcId=$pcId, type=$type, '
+        'bytesSent=${values['bytesSent'] ?? 'na'}, bytesReceived=${values['bytesReceived'] ?? 'na'}, '
+        'framesSent=${values['framesSent'] ?? 'na'}, framesReceived=${values['framesReceived'] ?? 'na'}, '
+        'framesDecoded=${values['framesDecoded'] ?? 'na'}, framesDropped=${values['framesDropped'] ?? 'na'}, '
+        'width=${values['frameWidth'] ?? 'na'}, height=${values['frameHeight'] ?? 'na'}';
+  }
+
+  /// Observational bounded video RTP snapshot for [peerId].
+  Future<void> logVideoRtpSnapshot(String callId, String peerId) async {
+    final peer = _peers[peerId];
+    if (peer == null || peer.isDisposed) return;
+    try {
+      final stats = await peer.pc.getStats();
+      final pcId = peer.pc.hashCode.toRadixString(16);
+      for (final report in stats) {
+        final line = formatVideoRtpReport(
+          callId: callId,
+          peerId: peerId,
+          pcId: pcId,
+          type: report.type,
+          values: report.values,
+        );
+        if (line != null) {
+          CallDiagLogger.log(line);
+        }
+      }
+    } catch (_) {}
   }
 
   /// [ANDROID_ROUTING]: Explicitly toggle speakerphone and audio mode.
@@ -1991,6 +2152,8 @@ class WebRTCConnectionManager {
 
     peer.pc.onSignalingState = (state) {
       debugPrint('🚦 WebRTC: Peer $remoteUserId Signaling state: $state');
+      CallDiagLogger.log(
+          '[CALL_DIAG] SIGNALING_STATE_CHANGED: peer=$remoteUserId, pcId=${peer.pc.hashCode.toRadixString(16)}, state=${state.name}');
       if (!identical(_peers[remoteUserId], peer) || peer.isDisposed) {
         return;
       }
@@ -2270,6 +2433,59 @@ class WebRTCConnectionManager {
   }
 
   final Map<String, Set<String>> _seenCandidateKeys = {};
+  Future<void>? _pendingAudioInit;
+
+  /// [PHASE 03.38-BD-F]: Guarantees a valid local audio track exists and is
+  /// bound to the negotiated audio transceiver (`SendRecv`) before `createAnswer()`.
+  /// Reuses any existing audio track, preserves existing video tracks, and
+  /// deduplicates concurrent initialization requests.
+  Future<bool> ensureCalleeAudioReadyForAnswer(
+    String remoteUserId, {
+    String? callId,
+  }) async {
+    final peer = _peers[remoteUserId];
+    if (peer == null || peer.isDisposed) return false;
+
+    final hadTrackBefore = localStream?.getAudioTracks().isNotEmpty ?? false;
+    final bool initRequired = !hadTrackBefore;
+    bool initSucceeded = hadTrackBefore;
+
+    if (!hadTrackBefore) {
+      try {
+        final inFlight = _pendingAudioInit;
+        if (inFlight != null) {
+          await inFlight;
+        } else {
+          final future = initLocalMedia(isAudio: true, isVideo: false);
+          _pendingAudioInit = future;
+          try {
+            await future;
+          } finally {
+            if (identical(_pendingAudioInit, future)) {
+              _pendingAudioInit = null;
+            }
+          }
+        }
+        initSucceeded = localStream?.getAudioTracks().isNotEmpty ?? false;
+      } catch (e) {
+        _emitDiag(
+            '[CALL_DIAG] CALLEE_AUDIO_INIT_FAILED: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=${peer.peerGeneration}, error=${e.runtimeType}');
+        return false;
+      }
+    }
+
+    final hasTrackAfter = localStream?.getAudioTracks().isNotEmpty ?? false;
+    if (!hasTrackAfter) {
+      _emitDiag(
+          '[CALL_DIAG] CALLEE_AUDIO_TRACK_MISSING: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=${peer.peerGeneration}, initRequired=$initRequired, initSucceeded=$initSucceeded');
+      return false;
+    }
+
+    final bound = await ensureLocalAudioBoundForAnswer(remoteUserId);
+    _emitDiag(
+        '[CALL_DIAG] CALLEE_AUDIO_READY_FOR_ANSWER: callId=${callId ?? 'unknown'}, peer=$remoteUserId, gen=${peer.peerGeneration}, hadTrackBefore=$hadTrackBefore, initRequired=$initRequired, bound=$bound');
+    return bound;
+  }
 
   /// [PHASE 03.16]: Ensure callee's local audio track is bound to the negotiated
   /// remote audio transceiver (Unified Plan) with SendRecv direction before createAnswer().

@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'package:talkmate_ai/core/diagnostics/independent_diag_sink.dart';
+
 /// Production-safe, non-blocking asynchronous diagnostic file sink for Windows & cross-platform diagnostics.
 ///
 /// Features:
@@ -60,6 +62,16 @@ class CallDiagLogger {
   /// Also mirrors to `debugPrint` for active debugging consoles.
   static void log(String message) {
     debugPrint(message);
+
+    // J-B-R27: Mirror structured CALL_DIAG events into the independent JSONL sink
+    // so Android Release APKs and Windows GUI builds persist machine-readable
+    // diagnostics without depending on Logcat or stderr.
+    IndependentDiagSink.instance.emitFromLegacyLine(message);
+    if (message.contains('CALL_ENDED') ||
+        message.contains('DISPOSE') ||
+        message.contains('CLEANUP')) {
+      unawaited(IndependentDiagSink.instance.flush());
+    }
 
     if (_initFailed) return;
 

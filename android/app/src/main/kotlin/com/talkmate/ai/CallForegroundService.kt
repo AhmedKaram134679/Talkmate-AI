@@ -21,6 +21,67 @@ class CallForegroundService : Service() {
         @Volatile
         var pendingCallAction: MutableMap<String, String>? = null
 
+        private val bgDeclineLock = Any()
+        @Volatile
+        private var activeBgDeclineCallId: String? = null
+        private const val BG_DECLINE_TIMEOUT_MS = 15_000L
+        private const val CONNECTED_DECLINE_HANDOFF_MS = 4_000L
+        private val connectedHandoffHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        private val connectedHandoffRunnables = mutableMapOf<String, Runnable>()
+
+        private val declineCoordinator = DeclineCoordinator(
+            notifyConnected = { _ -> MainActivity.notifyPendingCallAction() },
+            scheduleHandoffTimeout = { callId, _, onTimeout ->
+                val runnable = Runnable {
+                    synchronized(bgDeclineLock) {
+                        connectedHandoffRunnables.remove(callId)
+                    }
+                    Log.w("CallService", "CONNECTED_DECLINE_HANDOFF_TIMEOUT callId=$callId -> fallback")
+                    onTimeout()
+                }
+                synchronized(bgDeclineLock) {
+                    connectedHandoffRunnables[callId] = runnable
+                }
+                connectedHandoffHandler.postDelayed(runnable, CONNECTED_DECLINE_HANDOFF_MS)
+            },
+            cancelHandoffTimeout = { callId ->
+                val runnable = synchronized(bgDeclineLock) {
+                    connectedHandoffRunnables.remove(callId)
+                }
+                if (runnable != null) {
+                    connectedHandoffHandler.removeCallbacks(runnable)
+                }
+            },
+            launchFallback = { callId, _ ->
+                activeServiceInstance?.executeBackgroundDecline(callId)
+            },
+            clearPendingActionIfMatching = { callId ->
+                synchronized(bgDeclineLock) {
+                    if (pendingCallAction?.get("callId") == callId) {
+                        pendingCallAction = null
+                    }
+                }
+            }
+        )
+
+        @Volatile
+        private var activeServiceInstance: CallForegroundService? = null
+
+        fun reportConnectedDeclineResult(
+            callId: String,
+            operationId: String,
+            acknowledge: Boolean,
+            outcome: String
+        ): Boolean {
+            val accepted = declineCoordinator.onConnectedResult(callId, operationId, acknowledge, outcome)
+            if (accepted) {
+                Log.d("CallService", "CONNECTED_DECLINE_COMPLETED callId=$callId ack=$acknowledge outcome=$outcome")
+            } else {
+                Log.d("CallService", "CONNECTED_DECLINE_LATE_IGNORED callId=$callId outcome=$outcome")
+            }
+            return accepted
+        }
+
         private const val CHANNEL_RINGING = "calls_ringing_v1"
         private const val CHANNEL_ACTIVE = "calls_active_v1"
         
@@ -48,13 +109,107 @@ class CallForegroundService : Service() {
     }
 
     private fun handleDecline(callId: String) {
+        activeServiceInstance = this
         if (callId != "unknown") {
-            pendingCallAction = mutableMapOf(
-                "action" to "decline",
-                "callId" to callId
-            )
+            synchronized(bgDeclineLock) {
+                pendingCallAction = mutableMapOf(
+                    "action" to "decline",
+                    "callId" to callId,
+                    "operationId" to "$callId:decline"
+                )
+            }
+            val started = declineCoordinator.startDecline(callId)
+            if (!started) {
+                Log.d("CallService", "DECLINE_DUPLICATE_IGNORED for $callId")
+            }
         }
         stopServiceAndRingtone()
+    }
+
+    private fun executeBackgroundDecline(callId: String) {
+        synchronized(bgDeclineLock) {
+            if (activeBgDeclineCallId == callId) {
+                Log.d("CallService", "BG_DECLINE_DUPLICATE_IGNORED for $callId")
+                return
+            }
+            activeBgDeclineCallId = callId
+        }
+
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        mainHandler.post {
+            var engine: io.flutter.embedding.engine.FlutterEngine? = null
+            val cleanedUp = java.util.concurrent.atomic.AtomicBoolean(false)
+
+            val cleanup = { acknowledge: Boolean, reason: String ->
+                if (cleanedUp.compareAndSet(false, true)) {
+                    declineCoordinator.onFallbackComplete(callId, "$callId:decline", acknowledge)
+                    synchronized(bgDeclineLock) {
+                        if (acknowledge && pendingCallAction?.get("callId") == callId) {
+                            pendingCallAction = null
+                        }
+                        if (activeBgDeclineCallId == callId) {
+                            activeBgDeclineCallId = null
+                        }
+                    }
+                    Log.d("CallService", "BG_DECLINE_ENGINE_DESTROYED callId=$callId ack=$acknowledge reason=$reason")
+                    try {
+                        engine?.destroy()
+                    } catch (_: Exception) {}
+                }
+            }
+
+            val timeoutRunnable = Runnable {
+                Log.w("CallService", "BG_DECLINE_TIMEOUT callId=$callId")
+                cleanup(false, "timeout")
+            }
+
+            try {
+                Log.d("CallService", "BG_DECLINE_ENGINE_START callId=$callId")
+                val loader = io.flutter.FlutterInjector.instance().flutterLoader()
+                loader.startInitialization(applicationContext)
+                loader.ensureInitializationComplete(applicationContext, null)
+
+                engine = io.flutter.embedding.engine.FlutterEngine(applicationContext)
+                val channel = io.flutter.plugin.common.MethodChannel(
+                    engine.dartExecutor.binaryMessenger,
+                    "com.example.talkmate_ai/background_decline"
+                )
+
+                channel.setMethodCallHandler { call, result ->
+                    when (call.method) {
+                        "getPendingDecline" -> {
+                            val current = pendingCallAction
+                            if (current != null && current["callId"] == callId) {
+                                result.success(mapOf("callId" to callId, "operationId" to "$callId:decline"))
+                            } else {
+                                result.success(null)
+                            }
+                        }
+                        "reportDeclineResult" -> {
+                            mainHandler.removeCallbacks(timeoutRunnable)
+                            val args = call.arguments as? Map<*, *>
+                            val ack = args?.get("acknowledge") == true
+                            val outcome = args?.get("outcome")?.toString() ?: "unknown"
+                            result.success(true)
+                            cleanup(ack, outcome)
+                        }
+                        else -> result.notImplemented()
+                    }
+                }
+
+                mainHandler.postDelayed(timeoutRunnable, BG_DECLINE_TIMEOUT_MS)
+                val entrypoint = io.flutter.embedding.engine.dart.DartExecutor.DartEntrypoint(
+                    loader.findAppBundlePath(),
+                    "package:talkmate_ai/services/call/background_decline_handler.dart",
+                    "backgroundDeclineMain"
+                )
+                engine.dartExecutor.executeDartEntrypoint(entrypoint)
+            } catch (e: Exception) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                Log.e("CallService", "Background decline bridge error: ${e.message}")
+                cleanup(false, "exception")
+            }
+        }
     }
 
     private fun handleStop(callId: String) {
@@ -171,28 +326,54 @@ class CallForegroundService : Service() {
     }
 
     private fun buildRingingNotification(callerName: String, isVideo: Boolean, callId: String, senderId: String): Notification {
-        // Accept action Intent: opens MainActivity with full call info
-        val acceptIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("route", "/call_ringing") 
+        // Notification tap / full-screen Intent: opens ringing screen without auto-accepting
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            data = android.net.Uri.parse("talkmate://call/$callId/open")
+            putExtra("route", "/call_ringing")
             putExtra("callId", callId)
             putExtra("otherId", senderId)
+            putExtra("callerName", callerName)
+            putExtra("isIncoming", true)
+            putExtra("isVideo", isVideo)
+            putExtra("action", "open")
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            this,
+            ("open:$callId").hashCode(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        // Answer action Intent: opens MainActivity and executes Accept flow for this exact callId
+        val acceptIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            data = android.net.Uri.parse("talkmate://call/$callId/accept")
+            putExtra("route", "/call_ringing")
+            putExtra("callId", callId)
+            putExtra("otherId", senderId)
+            putExtra("callerName", callerName)
             putExtra("isIncoming", true)
             putExtra("isVideo", isVideo)
             putExtra("action", "accept")
         }
         val acceptPendingIntent = PendingIntent.getActivity(
-            this, 1001, acceptIntent,
+            this,
+            ("accept:$callId").hashCode(),
+            acceptIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Decline action Intent: sends stop command to CallForegroundService
+        // Decline action Intent: sends stop command to CallForegroundService with exact call_id
         val declineIntent = Intent(this, CallForegroundService::class.java).apply {
             action = ACTION_DECLINE_CALL
+            data = android.net.Uri.parse("talkmate://call/$callId/decline")
             putExtra("call_id", callId)
         }
         val declinePendingIntent = PendingIntent.getService(
-            this, 1002, declineIntent,
+            this,
+            ("decline:$callId").hashCode(),
+            declineIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -202,8 +383,8 @@ class CallForegroundService : Service() {
             .setContentText("$callerName is calling...")
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setFullScreenIntent(acceptPendingIntent, true)
-            .setContentIntent(acceptPendingIntent)
+            .setFullScreenIntent(openPendingIntent, true)
+            .setContentIntent(openPendingIntent)
             .addAction(android.R.drawable.ic_menu_call, "Answer", acceptPendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declinePendingIntent)
             .setOngoing(true)

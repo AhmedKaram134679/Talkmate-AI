@@ -16,6 +16,29 @@ class CallNotificationManager {
   static final CallNotificationManager instance = CallNotificationManager._();
   CallNotificationManager._();
 
+  /// Role-based ringtone asset assignment:
+  /// - Caller (outgoing ringback): `call_incomming.mp3`
+  /// - Callee (incoming ringtone): `call_ringtone.mp3`
+  static String ringtoneAssetForRole({required bool isCaller}) {
+    return isCaller ? 'call_incomming.mp3' : 'call_ringtone.mp3';
+  }
+
+  /// On Android, native RingtoneController (via CallForegroundService) is the
+  /// sole owner of incoming-call ringtone playback (`call_ringtone.mp3`).
+  /// Suppressing Dart-side AppAudioService incoming playback on Android
+  /// prevents simultaneous duplicate playback.
+  static bool shouldPlayDartIncomingRingtone({
+    bool? isWebOverride,
+    TargetPlatform? platformOverride,
+  }) {
+    final isWeb = isWebOverride ?? kIsWeb;
+    final platform = platformOverride ?? defaultTargetPlatform;
+    if (!isWeb && platform == TargetPlatform.android) {
+      return false;
+    }
+    return true;
+  }
+
   final FlutterLocalNotificationsPlugin localNotifications =
       FlutterLocalNotificationsPlugin();
 
@@ -168,8 +191,12 @@ class CallNotificationManager {
           ringtonePath: null, // [FIX]: Disable system ringtone for parity
         ),
       );
-      // Trigger AppAudioService for Android/iOS so we use our assets
-      unawaited(AppAudioService.instance.play('call_ringtone.mp3', loop: true));
+      // Trigger AppAudioService only on platforms without native RingtoneController
+      // (e.g. iOS), preventing duplicate playback on Android.
+      if (shouldPlayDartIncomingRingtone()) {
+        unawaited(
+            AppAudioService.instance.play('call_ringtone.mp3', loop: true));
+      }
       await FlutterCallkitIncoming.showCallkitIncoming(params);
     } else {
       // Windows/Android Fallback with High Priority
