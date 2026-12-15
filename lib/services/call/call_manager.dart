@@ -18,6 +18,7 @@ import 'package:talkmate_ai/core/utils/app_logger.dart';
 import 'package:talkmate_ai/core/utils/call_diag_logger.dart';
 import 'package:talkmate_ai/data/models/call_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_call_repository.dart';
+import 'package:talkmate_ai/data/repositories/supabase/supabase_user_repository.dart';
 import 'package:talkmate_ai/data/services/media_services.dart';
 import 'package:talkmate_ai/services/audio/app_audio_service.dart';
 import 'package:talkmate_ai/services/call/background_decline_handler.dart';
@@ -535,12 +536,19 @@ class CallManager extends GetxService
     callStatus.value = CallStatus.ringing;
     isIncoming = true; // [MANDATORY_FIX]: Explicit pathway separation
 
-    // Fetch caller profile for UI
-    final profile = await Supabase.instance.client
-        .from('profiles')
-        .select()
-        .eq('id', session.senderId)
-        .maybeSingle();
+    // Fetch caller profile for UI via hardened get_safe_profiles RPC (OP-12)
+    Map<String, dynamic>? profile;
+    if (session.senderId.trim().isNotEmpty) {
+      try {
+        final safeRows = await SupabaseUserRepository()
+            .getSafeProfiles([session.senderId.trim()]);
+        if (safeRows.isNotEmpty) {
+          profile = safeRows.first;
+        }
+      } catch (e) {
+        debugPrint('⚠️ CallManager: Safe caller profile RPC failed: $e');
+      }
+    }
     final callerName =
         profile?['full_name'] ?? profile?['username'] ?? 'مستخدم TalkMate';
 

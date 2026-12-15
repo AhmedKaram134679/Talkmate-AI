@@ -35,6 +35,7 @@ import 'package:talkmate_ai/data/models/call_model.dart';
 import 'package:talkmate_ai/data/models/user_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_call_repository.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_user_repository.dart';
+import 'package:talkmate_ai/data/repositories/supabase/supabase_user_repository.dart';
 import 'package:talkmate_ai/localization/app_localizations.dart';
 import 'package:talkmate_ai/services/audio/app_audio_service.dart';
 import 'package:talkmate_ai/services/call/call_manager.dart';
@@ -1933,11 +1934,7 @@ class CommunicationController extends GetxController
 
       if (participants.any((p) => p.id == otherId)) return;
 
-      final profile = await _supabase
-          .from('profiles')
-          .select()
-          .eq('id', otherId)
-          .maybeSingle();
+      final profile = await _fetchSafeProfileById(otherId?.toString());
 
       final resolvedName = CallForegroundService.resolveActiveCallerName(
         participantName: profile?['full_name']?.toString(),
@@ -1986,12 +1983,8 @@ class CommunicationController extends GetxController
     final calleeId = data['receiver_id'] ?? data['callee_id'];
     final otherId = currentUserId == callerId ? calleeId : callerId;
 
-    // 3. Fetch Name
-    final profile = await _supabase
-        .from('profiles')
-        .select()
-        .eq('id', otherId)
-        .maybeSingle();
+    // 3. Fetch Name via hardened get_safe_profiles RPC (OP-12)
+    final profile = await _fetchSafeProfileById(otherId?.toString());
     sessionName.value = profile?['username'] ?? 'Unknown';
 
     // 4. Role Dispatch (Deterministic Reset)
@@ -3412,13 +3405,35 @@ class CommunicationController extends GetxController
     );
   }
 
+  /// [OP-12] Fetch safe public-facing profiles via hardened `get_safe_profiles(uuid[])` RPC.
+  Future<Map<String, Map<String, dynamic>>> _fetchSafeProfilesMap(
+      List<String> userIds) async {
+    final uniqueIds =
+        userIds.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet().toList();
+    if (uniqueIds.isEmpty) return const {};
+    try {
+      final rows = await SupabaseUserRepository().getSafeProfiles(uniqueIds);
+      return {
+        for (final row in rows)
+          if ((row['id']?.toString() ?? '').isNotEmpty)
+            row['id'].toString(): row,
+      };
+    } catch (e) {
+      debugPrint('⚠️ Sovereign: Safe profile RPC fetch failed: $e');
+      return const {};
+    }
+  }
+
+  Future<Map<String, dynamic>?> _fetchSafeProfileById(String? userId) async {
+    final normalized = userId?.trim() ?? '';
+    if (normalized.isEmpty) return null;
+    final map = await _fetchSafeProfilesMap([normalized]);
+    return map[normalized];
+  }
+
   Future<void> _fetchRemoteProfile(String userId) async {
     try {
-      final profile = await _supabase
-          .from('profiles')
-          .select()
-          .eq('id', userId)
-          .maybeSingle();
+      final profile = await _fetchSafeProfileById(userId);
 
       if (profile != null) {
         final index = participants.indexWhere((p) => p.id == userId);
@@ -5273,11 +5288,7 @@ class CommunicationController extends GetxController
   Future<void> _handleInsertParticipant(Map<String, dynamic> record) async {
     final userId = record['user_id'] as String;
     if (participants.any((p) => p.id == userId)) return;
-    final profile = await _supabase
-        .from('profiles')
-        .select()
-        .eq('id', userId)
-        .maybeSingle();
+    final profile = await _fetchSafeProfileById(userId);
     participants.add(_parseParticipantFromRow(record, profile: profile));
     debugPrint('[ROOM] UI updated');
   }
@@ -5317,9 +5328,7 @@ class CommunicationController extends GetxController
     final rows = List<Map<String, dynamic>>.from(
         await _supabase.from('room_participants').select().eq('room_id', id));
     final userIds = rows.map((r) => r['user_id'] as String).toList();
-    final profiles = List<Map<String, dynamic>>.from(
-        await _supabase.from('profiles').select().inFilter('id', userIds));
-    final profilesMap = {for (final p in profiles) (p['id'] as String): p};
+    final profilesMap = await _fetchSafeProfilesMap(userIds);
 
     participants.assignAll(rows
         .map((r) => _parseParticipantFromRow(r,
