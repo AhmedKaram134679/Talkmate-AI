@@ -31,6 +31,16 @@ class MockUserRepository implements IUserRepository {
   Future<AppUser?> getById(String userId) async => _users[userId];
 
   @override
+  Future<Map<String, AppUser>> getSafeProfilesMap(List<String> userIds) async {
+    final result = <String, AppUser>{};
+    for (final id in userIds.toSet()) {
+      final u = _users[id];
+      if (u != null) result[id] = u;
+    }
+    return result;
+  }
+
+  @override
   Stream<AppUser?> watchById(String userId) {
     Future.microtask(() => _emit(userId));
     return _controllerFor(userId).stream;

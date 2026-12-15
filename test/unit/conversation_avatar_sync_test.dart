@@ -33,6 +33,11 @@ class TestMockUserRepository implements IUserRepository {
   Future<data_user.AppUser?> getById(String id) async => _users[id];
 
   @override
+  Future<Map<String, data_user.AppUser>> getSafeProfilesMap(
+          List<String> userIds) async =>
+      {for (final id in userIds) if (_users.containsKey(id)) id: _users[id]!};
+
+  @override
   Stream<data_user.AppUser?> watchById(String id) {
     // ignore: close_sinks
     final controller = _controllers.putIfAbsent(

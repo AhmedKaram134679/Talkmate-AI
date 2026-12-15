@@ -13,14 +13,71 @@ class AppConfig {
   // Note: baseUrl might track a custom backend if separate from Supabase
   static const String baseUrl = 'https://api.talkmate-ai.com';
 
-  // Supabase Configuration
-  static const String supabaseUrl = 'https://icdbbfsjbslzctshxytd.supabase.co';
-  static const String supabasePublishableKey =
+  // Environment & Supabase Configuration (OP-04.21.2.2.1)
+  static const String appEnv =
+      String.fromEnvironment('APP_ENV', defaultValue: 'default');
+  static const String stagingProjectRef = 'mktevkqgbgvvznzkjxqg';
+
+  static const String _envSupabaseUrl =
+      String.fromEnvironment('SUPABASE_URL', defaultValue: '');
+  static const String _envSupabaseAnonKey =
+      String.fromEnvironment('SUPABASE_ANON_KEY', defaultValue: '');
+
+  static const String _defaultSupabaseUrl =
+      'https://icdbbfsjbslzctshxytd.supabase.co';
+  static const String _defaultSupabasePublishableKey =
       'sb_publishable_loaosurb1A-U9xeP_5PjDw_RNc3OEBs';
+
+  /// When APP_ENV=staging, NEVER silently fall back to the default/production config.
+  static const String supabaseUrl = appEnv == 'staging'
+      ? _envSupabaseUrl
+      : (_envSupabaseUrl != '' ? _envSupabaseUrl : _defaultSupabaseUrl);
+
+  static const String supabasePublishableKey = appEnv == 'staging'
+      ? _envSupabaseAnonKey
+      : (_envSupabaseAnonKey != ''
+          ? _envSupabaseAnonKey
+          : _defaultSupabasePublishableKey);
 
   /// Backward-compatibility alias for [supabasePublishableKey].
   @Deprecated('Use supabasePublishableKey instead.')
   static const String supabaseAnonKey = supabasePublishableKey;
+
+  /// Validates Supabase environment configuration fail-closed.
+  /// Returns the sanitized project reference on success; throws [StateError] on mismatch.
+  static String validateSupabaseEnvironment({
+    required String env,
+    required String url,
+    required String anonKey,
+  }) {
+    final trimmedUrl = url.trim();
+    final trimmedKey = anonKey.trim();
+    if (trimmedUrl.isEmpty) {
+      throw StateError('Missing SUPABASE_URL for APP_ENV=$env');
+    }
+    if (trimmedKey.isEmpty) {
+      throw StateError('Missing SUPABASE_ANON_KEY for APP_ENV=$env');
+    }
+    final uri = Uri.tryParse(trimmedUrl);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        !uri.host.endsWith('.supabase.co')) {
+      throw StateError('Malformed SUPABASE_URL for APP_ENV=$env');
+    }
+    final projectRef = uri.host.split('.').first;
+    if (env == 'staging' && projectRef != stagingProjectRef) {
+      throw StateError(
+        'Staging environment mismatch: expected $stagingProjectRef, got $projectRef',
+      );
+    }
+    return projectRef;
+  }
+
+  static String validateActiveEnvironment() => validateSupabaseEnvironment(
+        env: appEnv,
+        url: supabaseUrl,
+        anonKey: supabasePublishableKey,
+      );
 
   static const Duration apiTimeout = Duration(seconds: 30);
 

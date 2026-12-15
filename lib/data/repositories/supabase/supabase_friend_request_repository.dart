@@ -3,10 +3,33 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:talkmate_ai/data/models/friend_request_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_friend_request_repository.dart';
 
-class SupabaseFriendRequestRepository implements IFriendRequestRepository {
-  SupabaseFriendRequestRepository();
+typedef FriendRequestRpcCaller = Future<dynamic> Function(
+  String functionName, {
+  Map<String, dynamic>? params,
+});
 
-  final _client = Supabase.instance.client;
+class SupabaseFriendRequestRepository implements IFriendRequestRepository {
+  SupabaseFriendRequestRepository({
+    SupabaseClient? client,
+    FriendRequestRpcCaller? rpcCaller,
+  })  : _clientOverride = client,
+        _rpcCaller = rpcCaller;
+
+  final SupabaseClient? _clientOverride;
+  final FriendRequestRpcCaller? _rpcCaller;
+
+  SupabaseClient get _client => _clientOverride ?? Supabase.instance.client;
+
+  Future<dynamic> _callRpc(
+    String functionName, {
+    required Map<String, dynamic> params,
+  }) {
+    final rpc = _rpcCaller;
+    if (rpc != null) {
+      return rpc(functionName, params: params);
+    }
+    return _client.rpc(functionName, params: params);
+  }
 
   @override
   Future<void> sendRequest(
@@ -49,25 +72,48 @@ class SupabaseFriendRequestRepository implements IFriendRequestRepository {
 
   @override
   Future<void> accept(String requestId) async {
-    await _client.from('friend_requests').update({
-      'status': FriendRequestStatus.accepted.name,
-      'updated_at': DateTime.now().toIso8601String(),
-    }).eq('id', requestId);
+    final result = await _callRpc(
+      'respond_friend_request',
+      params: <String, dynamic>{
+        'p_request_id': requestId,
+        'p_action': 'accepted',
+      },
+    );
+    if (result is! String || result != 'accepted') {
+      throw StateError(
+        'Unexpected respond_friend_request response for accept: $result',
+      );
+    }
   }
 
   @override
   Future<void> decline(String requestId) async {
-    await _client.from('friend_requests').update({
-      'status': FriendRequestStatus.declined.name,
-      'updated_at': DateTime.now().toIso8601String(),
-    }).eq('id', requestId);
+    final result = await _callRpc(
+      'respond_friend_request',
+      params: <String, dynamic>{
+        'p_request_id': requestId,
+        'p_action': 'rejected',
+      },
+    );
+    if (result is! String || result != 'rejected') {
+      throw StateError(
+        'Unexpected respond_friend_request response for decline: $result',
+      );
+    }
   }
 
   @override
   Future<void> cancel(String requestId) async {
-    await _client.from('friend_requests').update({
-      'status': FriendRequestStatus.canceled.name,
-      'updated_at': DateTime.now().toIso8601String(),
-    }).eq('id', requestId);
+    final result = await _callRpc(
+      'cancel_friend_request',
+      params: <String, dynamic>{
+        'p_request_id': requestId,
+      },
+    );
+    if (result is! String || result != 'canceled') {
+      throw StateError(
+        'Unexpected cancel_friend_request response for cancel: $result',
+      );
+    }
   }
 }

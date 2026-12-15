@@ -5,7 +5,6 @@ import 'package:talkmate_ai/controllers/auth_controller.dart';
 import 'package:talkmate_ai/data/models/friend_request_model.dart';
 import 'package:talkmate_ai/data/models/user_model.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_friend_request_repository.dart';
-import 'package:talkmate_ai/data/repositories/contracts/i_friendship_repository.dart';
 import 'package:talkmate_ai/data/repositories/contracts/i_user_repository.dart';
 import 'package:talkmate_ai/localization/app_localizations.dart';
 import 'package:talkmate_ai/utils/user_display.dart';
@@ -22,7 +21,6 @@ class _FriendRequestsScreenState extends State<FriendRequestsScreen>
   late TabController _tabController;
   final _auth = Get.find<AuthController>();
   final _frRepo = Get.find<IFriendRequestRepository>();
-  final _friendRepo = Get.find<IFriendshipRepository>();
   final _userRepo = Get.find<IUserRepository>();
 
   @override
@@ -288,10 +286,6 @@ class _FriendRequestsScreenState extends State<FriendRequestsScreen>
           onPressed: () async {
             try {
               await _frRepo.accept(req.id);
-              await _friendRepo.createFriendship(
-                userA: req.fromUserId,
-                userB: req.toUserId,
-              );
               Get.snackbar(
                 'تم',
                 'تم قبول طلب الصداقة',

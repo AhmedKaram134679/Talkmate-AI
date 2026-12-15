@@ -244,19 +244,12 @@ class SupabaseNotificationRepository implements INotificationRepository {
 
   @override
   Future<void> rollbackToSnapshot(String userId, String snapshotId) async {
-    // 1. Update the current version in settings
-    await _client.from('notification_ai_settings').update({
-      'weight_version_id': snapshotId,
-      'stability_score': 1.0,
-    }).eq('user_id', userId);
-
-    // 2. Log the rollback in governance audit
-    await _client.from('ai_governance_audit').insert({
-      'user_id': userId,
-      'action_type': 'manual_rollback',
-      'details': {'snapshot_id': snapshotId},
-      'severity': 'warning',
-    });
+    await _client.rpc(
+      'rollback_ai_weight_snapshot',
+      params: {
+        'p_snapshot_id': snapshotId,
+      },
+    );
   }
 
   @override

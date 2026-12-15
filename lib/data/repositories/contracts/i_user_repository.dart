@@ -4,6 +4,7 @@ import 'package:talkmate_ai/data/models/user_model.dart';
 abstract class IUserRepository {
   Future<void> upsertUser(AppUser user);
   Future<AppUser?> getById(String userId);
+  Future<Map<String, AppUser>> getSafeProfilesMap(List<String> userIds);
   Stream<AppUser?> watchById(String userId);
   Future<void> updateStatus(String userId, UserStatus status,
       {DateTime? lastSeen});

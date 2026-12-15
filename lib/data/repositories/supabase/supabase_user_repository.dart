@@ -49,6 +49,7 @@ class SupabaseUserRepository implements IUserRepository {
 
   @override
   Future<AppUser?> getById(String userId) async {
+    AppUser? completeProfile;
     int attempts = 0;
     while (attempts < 3) {
       try {
@@ -59,17 +60,113 @@ class SupabaseUserRepository implements IUserRepository {
             .maybeSingle()
             .timeout(const Duration(seconds: 10));
 
-        if (response == null) return null;
-        return AppUser.fromJson(response);
+        if (response != null) {
+          completeProfile = AppUser.fromJson(response);
+        }
+        break;
       } catch (e) {
         attempts++;
         debugPrint(
             'SupabaseUserRepository: getById error (Attempt $attempts): $e');
-        if (attempts >= 3) return null;
+        if (attempts >= 3) break;
         await Future.delayed(Duration(seconds: 2 * attempts));
       }
     }
-    return null;
+
+    // [OP-04.21.1] Overlay protected Presence fields from `get_safe_profiles` RPC
+    // while preserving complete-profile fields when available, or falling back to
+    // the safe RPC if direct `profiles` read is restricted by RLS.
+    try {
+      final safeRows = await getSafeProfiles([userId]);
+      if (safeRows.isNotEmpty) {
+        return mapSafeProfileRow(safeRows.first, base: completeProfile);
+      }
+    } catch (e) {
+      debugPrint('SupabaseUserRepository: getSafeProfiles overlay failed: $e');
+    }
+
+    return completeProfile;
+  }
+
+  @override
+  Future<Map<String, AppUser>> getSafeProfilesMap(List<String> userIds) async {
+    final uniqueIds = userIds.where((id) => id.isNotEmpty).toSet().toList();
+    if (uniqueIds.isEmpty) return {};
+    final rows = await getSafeProfiles(uniqueIds);
+    final result = <String, AppUser>{};
+    for (final row in rows) {
+      final id = row['id']?.toString();
+      if (id != null && id.isNotEmpty) {
+        result[id] = mapSafeProfileRow(row);
+      }
+    }
+    return result;
+  }
+
+  /// Maps a single `get_safe_profiles` RPC row into [AppUser], preserving
+  /// complete-profile fields from [base] when provided and preserving privacy-masked
+  /// NULL presence fields without fabricating online/offline status.
+  static AppUser mapSafeProfileRow(
+    Map<String, dynamic> row, {
+    AppUser? base,
+  }) {
+    final isOnline = row['is_online'] as bool?;
+    final currentStatus = row['current_status']?.toString();
+    final lastOfflineRaw = row['last_offline_at']?.toString();
+    final DateTime? lastOfflineAt =
+        lastOfflineRaw != null ? DateTime.tryParse(lastOfflineRaw) : null;
+
+    UserStatus mappedStatus;
+    if (isOnline == true) {
+      mappedStatus =
+          currentStatus == 'busy' ? UserStatus.busy : UserStatus.online;
+    } else if (isOnline == false) {
+      mappedStatus = UserStatus.offline;
+    } else {
+      // Privacy-masked NULL: preserve offline/masked neutral state without fabricating online.
+      mappedStatus = UserStatus.offline;
+    }
+
+    final displayName = (row['full_name']?.toString().trim().isNotEmpty == true)
+        ? row['full_name'].toString()
+        : (row['username']?.toString() ?? base?.displayName);
+
+    final avatarRevRaw = row['avatar_revision'];
+    final avatarRev = avatarRevRaw is int
+        ? avatarRevRaw
+        : int.tryParse(avatarRevRaw?.toString() ?? '');
+
+    if (base != null) {
+      return AppUser(
+        id: base.id,
+        email: base.email,
+        displayName: displayName ?? base.displayName,
+        photoUrl: row.containsKey('avatar_url')
+            ? row['avatar_url']?.toString()
+            : base.photoUrl,
+        about: row['about']?.toString() ?? base.about,
+        fcmTokens: base.fcmTokens,
+        status: mappedStatus,
+        lastSeen: lastOfflineAt,
+        createdAt: base.createdAt,
+        privacyShowLastSeen: base.privacyShowLastSeen,
+        privacyShowProfilePhoto: base.privacyShowProfilePhoto,
+        privacyShowStatus: base.privacyShowStatus,
+        avatarRevision: avatarRev ?? base.avatarRevision,
+      );
+    }
+
+    return AppUser(
+      id: row['id']?.toString() ?? '',
+      email: '',
+      displayName: displayName,
+      photoUrl: row['avatar_url']?.toString(),
+      about: row['about']?.toString(),
+      status: mappedStatus,
+      lastSeen: lastOfflineAt,
+      createdAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      avatarRevision: avatarRev ?? 0,
+    );
   }
 
   @override
@@ -78,7 +175,40 @@ class SupabaseUserRepository implements IUserRepository {
         .from('profiles')
         .stream(primaryKey: ['id'])
         .eq('id', userId)
-        .map((data) => data.isNotEmpty ? AppUser.fromJson(data.first) : null);
+        .asyncMap((data) async {
+          final base = data.isNotEmpty ? AppUser.fromJson(data.first) : null;
+          try {
+            final safeRows = await getSafeProfiles([userId]);
+            if (safeRows.isNotEmpty) {
+              return mapSafeProfileRow(safeRows.first, base: base);
+            }
+          } catch (_) {}
+          return base;
+        });
+  }
+
+  /// [OP-04.20] Safe batched profile + presence read via deployed `get_safe_profiles` RPC.
+  /// Returns exact columns: id, username, full_name, avatar_url, avatar_revision,
+  /// about, is_online, current_status, last_offline_at.
+  Future<List<Map<String, dynamic>>> getSafeProfiles(
+      List<String> userIds) async {
+    if (userIds.isEmpty) return [];
+    final results = <Map<String, dynamic>>[];
+    const batchSize = 100;
+    for (var i = 0; i < userIds.length; i += batchSize) {
+      final batch = userIds.sublist(
+        i,
+        i + batchSize > userIds.length ? userIds.length : i + batchSize,
+      );
+      final response = await _client.rpc(
+        'get_safe_profiles',
+        params: {'p_user_ids': batch},
+      ).timeout(const Duration(seconds: 10));
+      if (response is List) {
+        results.addAll(response.cast<Map<String, dynamic>>());
+      }
+    }
+    return results;
   }
 
   @override

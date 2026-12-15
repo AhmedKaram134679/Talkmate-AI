@@ -17,6 +17,10 @@ class MockUserRepository implements IUserRepository {
   Future<AppUser?> getById(String id) async => _users[id];
 
   @override
+  Future<Map<String, AppUser>> getSafeProfilesMap(List<String> userIds) async =>
+      {for (final id in userIds) if (_users.containsKey(id)) id: _users[id]!};
+
+  @override
   Future<void> upsertUser(AppUser user) async {
     _users[user.id] = user;
   }

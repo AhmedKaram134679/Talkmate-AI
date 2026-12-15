@@ -7,8 +7,10 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:talkmate_ai/core/diagnostics/presence_diagnostics.dart';
 import 'package:talkmate_ai/data/services/firebase_service.dart';
 import 'package:talkmate_ai/data/services/messaging_service.dart';
+import 'package:talkmate_ai/data/services/presence_service.dart';
 import 'package:talkmate_ai/localization/app_localizations.dart';
 import 'package:talkmate_ai/services/observability/analytics_service.dart';
 import 'package:talkmate_ai/services/observability/app_observability.dart';
@@ -209,8 +211,10 @@ class AuthController extends GetxController with WidgetsBindingObserver {
       final user = session?.user;
 
       if (user != null) {
-        _isLoggedIn.value = true;
+        // [OP-04.21.3.2] Assign _userId BEFORE _isLoggedIn so PresenceService's
+        // isLoggedInRx listener always observes the non-empty authenticated UID.
         _userId.value = user.id;
+        _isLoggedIn.value = true;
         _userEmail.value = user.email ?? '';
         final metaName = user.userMetadata?['username'] as String?;
         if (metaName != null &&
@@ -628,6 +632,39 @@ class AuthController extends GetxController with WidgetsBindingObserver {
   }
 
   Future<void> logout() async {
+    final corr = PresenceDiagnostics.nextCorrelationId('logout');
+    PresenceDiagnostics.log(
+      event: 'auth_logout_requested',
+      operation: 'logout',
+      correlationId: corr,
+    );
+    // [OP-04.20] Terminate active Presence session BEFORE signOut() while the
+    // authenticated JWT is still valid. Bounded timeout ensures logout never hangs.
+    PresenceDiagnostics.log(
+      event: 'auth_logout_presence_end_started',
+      operation: 'logout',
+      level: 'DEBUG',
+      correlationId: corr,
+    );
+    try {
+      final ended = await PresenceService.instance.endSessionForLogout();
+      PresenceDiagnostics.log(
+        event: 'auth_logout_presence_end_completed',
+        operation: 'logout',
+        result: ended ? 'success' : 'failure',
+        correlationId: corr,
+      );
+    } catch (e) {
+      PresenceDiagnostics.log(
+        event: 'auth_logout_presence_end_completed',
+        operation: 'logout',
+        level: 'WARNING',
+        result: 'failure',
+        errorType: PresenceDiagnostics.classifyError(e),
+        correlationId: corr,
+      );
+    }
+
     // Stop this device from receiving the previous user's pushes. It must run
     // BEFORE signOut(), because the RPC needs the authenticated session.
     try {
@@ -648,7 +685,31 @@ class AuthController extends GetxController with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('logout: deleteToken failed: $e');
     }
-    await _authService.signOut();
+    PresenceDiagnostics.log(
+      event: 'auth_signout_started',
+      operation: 'logout',
+      level: 'DEBUG',
+      correlationId: corr,
+    );
+    try {
+      await _authService.signOut();
+      PresenceDiagnostics.log(
+        event: 'auth_signout_succeeded',
+        operation: 'logout',
+        result: 'success',
+        correlationId: corr,
+      );
+    } catch (e) {
+      PresenceDiagnostics.log(
+        event: 'auth_signout_failed',
+        operation: 'logout',
+        level: 'ERROR',
+        result: 'failure',
+        errorType: PresenceDiagnostics.classifyError(e),
+        correlationId: corr,
+      );
+      rethrow;
+    }
   }
 
   Future<void> deleteAccount({required String password}) async {

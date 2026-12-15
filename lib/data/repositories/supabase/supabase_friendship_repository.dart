@@ -8,19 +8,16 @@ class SupabaseFriendshipRepository implements IFriendshipRepository {
 
   @override
   Future<void> sendFriendRequest(String fromId, String toId) async {
-    await _client.from('friends').insert({
-      'user_id': fromId,
-      'friend_id': toId,
-      'status': 'pending',
-    });
+    throw UnsupportedError(
+      'Direct friends INSERT is disabled; use IFriendRequestRepository.sendRequest.',
+    );
   }
 
   @override
   Future<void> acceptFriendRequest(String userId, String friendId) async {
-    await _client.from('friends').update({
-      'status': 'accepted',
-    }).or(
-        'and(user_id.eq.$userId,friend_id.eq.$friendId),and(user_id.eq.$friendId,friend_id.eq.$userId)');
+    throw UnsupportedError(
+      'Direct friends UPDATE is disabled; use IFriendRequestRepository.accept (respond_friend_request RPC).',
+    );
   }
 
   @override
@@ -51,8 +48,9 @@ class SupabaseFriendshipRepository implements IFriendshipRepository {
   @override
   Future<void> createFriendship(
       {required String userA, required String userB}) async {
-    await sendFriendRequest(userA, userB);
-    await acceptFriendRequest(userA, userB);
+    throw UnsupportedError(
+      'Direct friendship creation is disabled; use IFriendRequestRepository.accept (respond_friend_request RPC).',
+    );
   }
 
   @override
