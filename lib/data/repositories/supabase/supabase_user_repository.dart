@@ -37,13 +37,68 @@ class SupabaseUserRepository implements IUserRepository {
     }
   }
 
+  /// [OP-19 / R-01] Allowlisted columns permitted by Transaction 2 INSERT policy.
+  /// Never includes protected columns (`fcm_token`, `fcm_tokens`, `status`,
+  /// `last_seen`, `created_at`, `avatar_revision`).
+  static Map<String, dynamic> buildSafeInsertPayload(AppUser user) {
+    return {
+      'id': user.id,
+      'username': user.displayName,
+      'avatar_url': user.photoUrl,
+      'about': user.about,
+      'privacy_show_last_seen': user.privacyShowLastSeen,
+      'privacy_show_profile_photo': user.privacyShowProfilePhoto,
+      'privacy_show_status': user.privacyShowStatus,
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    };
+  }
+
+  /// [OP-19 / R-01] Allowlisted columns permitted by Transaction 2 UPDATE policy.
+  /// Excludes `id`, `email`, `created_at`, `fcm_token`, `fcm_tokens`, `status`,
+  /// `last_seen`, `platform`, `is_online`, and `avatar_revision`.
+  static Map<String, dynamic> buildSafeUpdatePayload(AppUser user) {
+    return {
+      'username': user.displayName,
+      'avatar_url': user.photoUrl,
+      'about': user.about,
+      'privacy_show_last_seen': user.privacyShowLastSeen,
+      'privacy_show_profile_photo': user.privacyShowProfilePhoto,
+      'privacy_show_status': user.privacyShowStatus,
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    };
+  }
+
   @override
   Future<void> upsertUser(AppUser user) async {
+    final currentAuthUser = _client.auth.currentUser;
+    if (currentAuthUser == null || currentAuthUser.id != user.id) {
+      throw StateError('Unauthorized: Cannot upsert profile of another user.');
+    }
+
     await _retry(() async {
-      await _client
+      // [OP-19 / R-01] Check own-row existence first so INSERT vs UPDATE uses
+      // strictly allowlisted column sets and conflict paths can never attempt
+      // to update protected columns (`id`, `email`, `fcm_tokens`, `status`,
+      // `last_seen`, `created_at`, `avatar_revision`).
+      final existing = await _client
           .from('profiles')
-          .upsert(user.toJson())
-          .timeout(const Duration(seconds: 15));
+          .select('id')
+          .eq('id', user.id)
+          .maybeSingle()
+          .timeout(const Duration(seconds: 10));
+
+      if (existing == null) {
+        await _client
+            .from('profiles')
+            .insert(buildSafeInsertPayload(user))
+            .timeout(const Duration(seconds: 15));
+      } else {
+        await _client
+            .from('profiles')
+            .update(buildSafeUpdatePayload(user))
+            .eq('id', user.id)
+            .timeout(const Duration(seconds: 15));
+      }
     });
   }
 
@@ -214,12 +269,14 @@ class SupabaseUserRepository implements IUserRepository {
   @override
   Future<void> updateStatus(String userId, UserStatus status,
       {DateTime? lastSeen}) async {
-    await _retry(() async {
-      await _client.from('profiles').update({
-        'status': status.name,
-        'last_seen': lastSeen?.toIso8601String(),
-      }).eq('id', userId);
-    });
+    // [OP-19 / R-02] Direct writes to `profiles.status` and `profiles.last_seen`
+    // are prohibited under Transaction 2. Presence state is owned exclusively
+    // by the database-backed PresenceService RPC lifecycle (`start_presence_session`,
+    // `heartbeat_presence_session`, `end_presence_session`).
+    debugPrint(
+      'ℹ️ SupabaseUserRepository.updateStatus($status) ignored: '
+      'direct profiles.status/last_seen writes are retired in favor of PresenceService RPCs.',
+    );
   }
 
   @override
